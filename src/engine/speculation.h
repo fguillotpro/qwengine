@@ -52,6 +52,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace qwengine::engine {
@@ -124,8 +125,12 @@ class SpeculationController {
   // sources can supply now; `lookup_token_prob` is PromptLookup's per-token probability
   // (exp(log_probability())), or ≤ 0 / NaN to use the window EMA of `lookup_window` (8, 4, 2;
   // 0 = unknown). Pinned modes only consider their own source (None → always plain decode).
+  // `mtp_conf` / `mtp_conf_expected` (qwengine-fast): each model draft's probability under its
+  // proposal and the proposal's sum_x q(x)^2, used by the DFlash/DMTP confidence width
+  // (QWENGINE_SPEC_CONF); empty = unknown.
   SpecDecision decide(int mtp_drafts_available, int lookup_drafts_available, float lookup_token_prob,
-                      int lookup_window = 0);
+                      int lookup_window = 0, std::span<const float> mtp_conf = {},
+                      std::span<const float> mtp_conf_expected = {});
 
   // Measured wall time of one verify/decode step of width T (1..9) and the time its CPU expert
   // tier worked (summed over the layers).
