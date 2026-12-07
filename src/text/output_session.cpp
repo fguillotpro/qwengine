@@ -121,7 +121,7 @@ struct DecoderState {
     std::array<std::string, 2> stop_pending;
     bool in_reasoning              = false;
     bool strip_content_leading     = false;
-    bool terminal                  = false;
+    FinishReason finish_reason     = FinishReason::None;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
     std::optional<std::uint32_t> matched_stop_order;
@@ -273,7 +273,7 @@ void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPol
 }
 
 void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput& emitted,
-                 std::uint32_t committed_tokens) {
+                 std::uint32_t committed_tokens, FinishReason reason) {
     if (!state.utf8_pending.empty()) {
         // A token budget can end between byte-level tokens of one code point.
         // Publish the standard replacement character rather than an invalid
@@ -289,15 +289,15 @@ void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput&
     } else {
         close_channel(state, OutputChannel::Content, emitted);
     }
-    state.stop_pending = {};
-    state.terminal     = true;
+    state.stop_pending   = {};
+    state.finish_reason = reason;
 }
 
 DecoderState terminal_state(DecoderState state) {
     state.utf8_pending.clear();
     state.think_marker_pending.clear();
-    state.stop_pending = {};
-    state.terminal     = true;
+    state.stop_pending   = {};
+    state.finish_reason = FinishReason::StopString;
     return state;
 }
 
@@ -385,7 +385,9 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
                                                      std::uint32_t total_budget_remaining,
                                                      FinishReason limit_reason) {
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
-    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (impl_->state.finish_reason != FinishReason::None) {
+        throw std::logic_error("output session is already terminal");
+    }
     if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
     if (impl_->semantic.control_pending) {
         throw std::logic_error("model output cannot advance while thinking control is pending");
@@ -462,14 +464,15 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
                 impl_->preview_state  = std::move(before_state);
                 impl_->preview_output = std::move(before_output);
             }
-            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count,
+                        FinishReason::StopToken);
             return complete(count, FinishReason::StopToken);
         }
     }
 
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == total_budget_remaining) {
-        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count, limit_reason);
         return complete(count, limit_reason);
     }
     if (impl_->preview_semantic.in_reasoning && impl_->preview_semantic.budget &&
@@ -504,7 +507,9 @@ std::span<const TokenId> OutputSession::pending_control_tokens() const noexcept 
 OutputDecision OutputSession::preview_control(std::span<const TokenId> tokens,
                                                        std::uint32_t total_budget_remaining) {
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
-    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (impl_->state.finish_reason != FinishReason::None) {
+        throw std::logic_error("output session is already terminal");
+    }
     if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
     const std::span<const TokenId> expected = pending_control_tokens();
     if (expected.empty() || tokens.size() != expected.size() ||
@@ -564,7 +569,9 @@ void OutputSession::validate_generation_capacity(std::uint32_t effective_output_
 
 OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
-    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (impl_->state.finish_reason != FinishReason::None) {
+        throw std::logic_error("output session is already terminal");
+    }
     if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
     if (reason == FinishReason::None || reason == FinishReason::StopString ||
         reason == FinishReason::StopToken) {
@@ -574,7 +581,7 @@ OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_semantic         = impl_->semantic;
     impl_->preview_semantic.control_pending = false;
     impl_->preview_output.clear();
-    terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
+    terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0, reason);
     impl_->preview_ready = true;
     return OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
@@ -593,8 +600,10 @@ PublishedOutput OutputSession::commit_preview() {
             delta.text = impl_->tool_call_output.feed(delta.text);
         }
     }
-    if (impl_->state.terminal) {
-        ToolCallOutputDecoder::Terminal terminal = impl_->tool_call_output.finish();
+    if (impl_->state.finish_reason != FinishReason::None) {
+        const bool capacity_limited = impl_->state.finish_reason == FinishReason::OutputLimit ||
+                                      impl_->state.finish_reason == FinishReason::ContextCapacity;
+        ToolCallOutputDecoder::Terminal terminal = impl_->tool_call_output.finish(capacity_limited);
         impl_->tool_calls                            = std::move(terminal.tool_calls);
         impl_->tool_call_parse                       = terminal.diagnostics;
         if (!terminal.content.empty()) {

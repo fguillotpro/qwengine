@@ -5,7 +5,9 @@
 #include "serve/cli_common.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+#include "text/tool_call_parser.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -21,6 +23,190 @@ void require(bool cond, const char* msg) {
         std::cerr << "FAIL: " << msg << "\n";
         std::exit(1);
     }
+}
+
+void test_exec_tool_alias() {
+    using namespace qwengine::text;
+    using Reason = ToolCallParseFallbackReason;
+    const std::string canonical =
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":"string"},"timeout_ms":{"type":"integer"}}}}})";
+    const std::string wrong_type =
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":"integer"}}}}})";
+    const std::string malformed =
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":true}}}}})";
+    const std::string exact =
+        R"({"type":"function","function":{"name":"exec","parameters":{"properties":{"cmd":{"type":"integer"},"timeout_ms":{"type":"integer"}}}}})";
+    const std::string call =
+        "<tool_call><function=exec><parameter=cmd>123</parameter>"
+        "<parameter=timeout_ms>42</parameter></function></tool_call>";
+    const auto parse = [&](const std::string& output, std::vector<std::string> tools) {
+        return parse_qwen_tool_call_output(output, 64, *build_tool_call_output_contract(tools, true));
+    };
+    const auto check_fallback = [&](const std::string& output, std::vector<std::string> tools,
+                                    Reason reason) {
+        const auto result = parse(output, tools);
+        require(!result.is_tool_call_response && result.tool_calls.empty() &&
+                    result.content == output && result.diagnostics.fallback_reason == reason,
+                "invalid exec alias must fall back verbatim");
+    };
+
+    const auto aliased = parse(call, {canonical});
+    require(aliased.tool_calls.size() == 1 && aliased.tool_calls[0].name == "exec_command" &&
+                aliased.tool_calls[0].arguments_json == R"({"cmd":"123","timeout_ms":42})",
+            "exec alias must use the canonical tool contract");
+    const auto exact_match = parse(call, {canonical, exact});
+    require(exact_match.tool_calls.size() == 1 && exact_match.tool_calls[0].name == "exec" &&
+                exact_match.tool_calls[0].arguments_json == R"({"cmd":123,"timeout_ms":42})",
+            "exact exec declaration must take precedence");
+
+    check_fallback(call, {}, Reason::UndeclaredTool);
+    check_fallback(call, {wrong_type}, Reason::UndeclaredTool);
+    check_fallback(call, {malformed}, Reason::UndeclaredTool);
+    check_fallback(call, {canonical, wrong_type}, Reason::UndeclaredTool);
+    check_fallback(call, {canonical, canonical}, Reason::UndeclaredTool);
+    check_fallback("<tool_call><function=exec><parameter=timeout_ms>42</parameter>"
+                   "</function></tool_call>", {canonical}, Reason::UndeclaredTool);
+    check_fallback("<tool_call><function=exec>text(await tools.exec_command({}))"
+                   "</function></tool_call>", {canonical}, Reason::MalformedStructure);
+    check_fallback("<tool_call><function=exec><parameter=cmd>first</parameter>"
+                   "<parameter=cmd>second</parameter></function></tool_call>",
+                   {canonical}, Reason::DuplicateParameter);
+    check_fallback("<exec><cmd>123</cmd></exec>", {canonical}, Reason::None);
+}
+
+void test_nameless_shell_tool_call() {
+    using namespace qwengine::text;
+    using Reason = ToolCallParseFallbackReason;
+    const auto tool = [](std::string name, std::string schema) {
+        return R"({"type":"function","function":{"name":")" + name +
+               R"(","parameters":)" + schema + "}}";
+    };
+    const std::string schema =
+        R"({"properties":{"cmd":{"type":"string"},"tty":{"type":"boolean"},"timeout_ms":{"type":"integer"},"workdir":{"type":"string"},"legacy":{"$ref":"#/opaque"}}})";
+    const std::string shell = tool("exec_command", schema);
+    const std::string alias = tool("exec", schema);
+    const std::string cmd_only = tool("run_shell", R"({"properties":{"cmd":{"type":"string"}}})");
+    const std::string no_cmd = tool("configure", R"({"properties":{"tty":{"type":"boolean"},"timeout_ms":{"type":"integer"}}})");
+    const std::string opaque = tool("maybe_shell", R"({"$ref":"#/opaque"})");
+    const std::string opaque_fields = tool("maybe_shell", R"({"properties":{"cmd":{"$ref":"#/opaque"},"tty":{"$ref":"#/opaque"},"timeout_ms":{"$ref":"#/opaque"}}})");
+    const std::string wrong_cmd = tool("exec_command", R"({"properties":{"cmd":{"type":"integer"}}})");
+    const std::string opaque_shell = tool("exec_command", R"({"$ref":"#/opaque","properties":{"cmd":{"type":"string"}}})");
+    const std::string command = "<tool_call><parameter=cmd>123</parameter>";
+    const std::string tty = "<parameter=tty>TRUE</parameter>";
+    const std::string timeout = "<parameter=timeout_ms>42</parameter>";
+    const std::string close = "</tool_call>";
+    const std::string call = command + tty + timeout + close;
+    const auto parse = [](const std::string& output, std::vector<std::string> tools) {
+        return parse_qwen_tool_call_output(output, 64, *build_tool_call_output_contract(tools, true));
+    };
+    const auto check_fallback = [&](const std::string& output, std::vector<std::string> tools,
+                                    Reason reason = Reason::UndeclaredTool) {
+        const auto result = parse(output, tools);
+        if (result.is_tool_call_response || !result.tool_calls.empty() ||
+            result.content != output || result.diagnostics.fallback_reason != reason) {
+            std::cerr << "Invalid nameless call did not fall back verbatim: " << output << '\n';
+            std::exit(1);
+        }
+    };
+
+    const auto recovered = parse("Running now.\n" + call, {shell, cmd_only, no_cmd});
+    require(recovered.is_tool_call_response && recovered.content == "Running now." &&
+                recovered.tool_calls.size() == 1 &&
+                recovered.tool_calls[0].name == "exec_command" &&
+                recovered.tool_calls[0].arguments_json == R"({"cmd":"123","tty":true,"timeout_ms":42})",
+            "nameless shell call must recover with typed arguments");
+    const auto empty_string = parse(command + "<parameter=workdir></parameter>" + close, {shell});
+    require(empty_string.tool_calls.size() == 1 &&
+                empty_string.tool_calls[0].arguments_json == R"({"cmd":"123","workdir":""})",
+            "declared string policy must retain an empty optional string");
+
+    check_fallback(call, {});
+    check_fallback(call, {alias});
+    check_fallback(command + close, {wrong_cmd});
+    check_fallback(command + close, {opaque_shell});
+    check_fallback(call, {shell, shell});
+    check_fallback(call, {shell, wrong_cmd});
+    check_fallback(call, {shell, alias});
+    check_fallback(command + close, {shell, cmd_only});
+    check_fallback(call, {shell, opaque});
+    check_fallback(call, {shell, opaque_fields});
+    check_fallback("<tool_call>" + tty + close, {shell});
+    check_fallback("<tool_call><parameter=cmd>\n \t\n</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=unknown>foo</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=legacy>foo</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=tty>yes</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=timeout_ms>2.5</parameter>" + close, {shell});
+    check_fallback(command + "<parameter=timeout_ms></parameter>" + close, {shell});
+    check_fallback(call + command, {shell}, Reason::MalformedStructure);
+    check_fallback(command + "</function>" + close, {shell}, Reason::MalformedStructure);
+    check_fallback(command + tty + tty + close, {shell}, Reason::DuplicateParameter);
+    check_fallback("<tool_call><parameter=cmd>echo</tool_call></parameter>" + close,
+                   {shell}, Reason::MalformedStructure);
+    check_fallback(call + "<tool_call><function=unknown></function></tool_call>", {shell});
+    check_fallback(call + " trailing text", {shell}, Reason::TrailingContent);
+
+    const std::string named_call =
+        "<tool_call><function=exec_command><parameter=cmd>123</parameter>"
+        "<parameter=tty>yes</parameter><parameter=timeout_ms></parameter></function></tool_call>";
+    const auto named = parse(named_call, {shell, shell});
+    require(named.tool_calls.size() == 1 &&
+                named.tool_calls[0].arguments_json == R"({"cmd":"123","tty":"yes"})" &&
+                named.diagnostics.schema_mismatch_arguments == 1 &&
+                named.diagnostics.empty_arguments_omitted == 1,
+            "exact name with identical declarations must use declared normalization");
+    const auto conflicting = parse(named_call, {shell, wrong_cmd, shell});
+    require(conflicting.tool_calls.size() == 1 &&
+                conflicting.tool_calls[0].arguments_json == R"({"cmd":123,"tty":"yes","timeout_ms":""})" &&
+                conflicting.diagnostics.schema_mismatch_arguments == 0 &&
+                conflicting.diagnostics.empty_arguments_omitted == 0,
+            "exact name with conflicting declarations must use legacy normalization");
+}
+
+void test_truncated_tool_batch() {
+    using namespace qwengine::text;
+    const std::vector<std::string> tools{
+        R"({"type":"function","function":{"name":"exec_command","parameters":{"properties":{"cmd":{"type":"string"}}}}})"};
+    const auto contract = build_tool_call_output_contract(tools, true);
+    const std::string open = "<tool_call><parameter=cmd>";
+    const std::string truncated = open + std::string(719 - open.size(), 'x');
+    const std::string complete = open + "echo ok</parameter></tool_call>";
+    const auto decode = [&](std::string_view body, bool capacity_limited, bool enabled = true) {
+        ToolCallOutputDecoder decoder(enabled ? contract : nullptr, 64);
+        std::string visible = decoder.feed("Working");
+        visible += decoder.feed("\n");
+        visible += decoder.feed(body.substr(0, 3));
+        visible += decoder.feed(body.substr(3));
+        auto terminal = decoder.finish(capacity_limited);
+        terminal.content.insert(0, visible);
+        return terminal;
+    };
+
+    const auto cut = decode(truncated, true);
+    require(cut.content == "Working" && cut.tool_calls.empty() &&
+                cut.diagnostics.marker_seen && cut.diagnostics.structured_call_count == 0,
+            "capacity cut inside a 719-byte nameless tool region must keep only the visible prefix");
+    for (const std::string& incomplete : {truncated, open + "literal </tool_call>",
+                                          std::string("<tool_cal")}) {
+        const auto mixed = decode(complete + incomplete, true);
+        require(mixed.content == "Working" && mixed.tool_calls.empty(),
+                "truncated mixed tool batch must emit neither XML nor calls");
+    }
+    const auto batch = decode(complete + complete, true);
+    require(batch.content == "Working" && batch.tool_calls.size() == 2 &&
+                batch.tool_calls[0].name == "exec_command" &&
+                batch.tool_calls[0].arguments_json == R"({"cmd":"echo ok"})",
+            "complete batch at capacity must keep both calls and nameless repair");
+    require(decode(truncated, false).content == "Working\n" + truncated,
+            "normal stop must restore malformed XML verbatim");
+    require(decode(truncated, true, false).content == "Working\n" + truncated,
+            "tool-disabled output must preserve XML verbatim");
+    require(decode("<tool_cal", true).content == "Working\n" &&
+                decode("<tool_cal", false).content == "Working\n<tool_cal",
+            "recognizable partial tool marker must be suppressed only at capacity");
+    require(decode("All done.", false).content == "Working\nAll done." &&
+                decode("Compare <", true).content == "Working\nCompare <" &&
+                decode("Compare <t", true).content == "Working\nCompare <t",
+            "ordinary text must keep its trailing bytes");
 }
 
 void test_reasoning_effort_and_cli() {
@@ -58,7 +244,9 @@ void test_speculation_controller() {
 }
 
 void test_qwen4_frontend_if_present() {
-    const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
+    const char* tokenizer_dir = std::getenv("QWENGINE_TEST_TOKENIZER_DIR");
+    const std::filesystem::path tok_dir =
+        tokenizer_dir != nullptr ? tokenizer_dir : "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
         std::cout << "  qwen4 frontend skipped (model dir not present)\n";
         return;
@@ -107,6 +295,41 @@ void test_qwen4_frontend_if_present() {
     require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");
     require(calls[0].arguments_json.find("NYC") != std::string::npos, "tool call args mismatch");
 
+    const auto check_capacity = [&](std::span<const TokenId> tokens, FinishReason limit,
+                                    bool between_rounds, std::string_view expected) {
+        auto session =
+            fe.make_output_session(p_tool, StopPolicy{}, OutputOptions{}, ThinkingControlOptions{});
+        const auto size = static_cast<std::uint32_t>(tokens.size());
+        const auto decision = session.preview_model(tokens, size + between_rounds, limit);
+        require(decision.finish_reason == (between_rounds ? FinishReason::None : limit),
+                "model preview must retain the actual finish reason");
+        std::string visible;
+        const auto publish = [&] {
+            for (const auto& delta : session.commit_preview()) {
+                if (delta.channel == OutputChannel::Content) { visible += delta.text; }
+            }
+        };
+        publish();
+        if (between_rounds) {
+            require(session.preview_terminal(limit).finish_reason == limit,
+                    "between-round preview must retain the actual finish reason");
+            publish();
+        }
+        require(visible == expected && session.take_tool_calls().empty(),
+                "capacity terminal must suppress unfinished tool XML and preserve plain content");
+    };
+    const std::string open = "<tool_call><function=get_weather><parameter=city>";
+    const std::string raw_xml = open + std::string(719 - open.size(), 'x');
+    auto capped = fe.tokenize_text("Thinking.</think>Working\n" + raw_xml);
+    constexpr std::size_t output_cap = 192;
+    require(capped.size() <= output_cap, "719-byte regression fixture must fit in the output cap");
+    capped.insert(capped.begin(), output_cap - capped.size(), capped.front());
+    check_capacity(capped, FinishReason::OutputLimit, false, "Working");
+    check_capacity(fe.tokenize_text("Thinking.</think>Working\n<tool_call><parameter=city>NYC"),
+                   FinishReason::ContextCapacity, true, "Working");
+    check_capacity(fe.tokenize_text("Thinking.</think>Compare <"),
+                   FinishReason::OutputLimit, false, "Compare <");
+
     // 4. Explicit temperature=0 clears default non-thinking presence_penalty unless explicitly set.
     {
         SamplingOverrides ov_def{};
@@ -132,6 +355,9 @@ void test_qwen4_frontend_if_present() {
 
 int main() {
     std::cout << "[test_text_and_spec]\n";
+    test_exec_tool_alias();
+    test_nameless_shell_tool_call();
+    test_truncated_tool_batch();
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_qwen4_frontend_if_present();

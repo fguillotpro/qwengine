@@ -174,10 +174,18 @@ Contract::Tool compile_tool_contract(const Json& definition) {
     if (name == function->end() || !name->is_string()) { return contract; }
     contract.name = name->get<std::string>();
 
+    contract.parameter_names_known = false;
     const auto schema = function->find("parameters");
     if (schema == function->end() || !schema->is_object()) { return contract; }
     const auto properties = schema->find("properties");
     if (properties == schema->end() || !properties->is_object()) { return contract; }
+
+    contract.parameter_names_known =
+        !schema->contains("$ref") && !schema->contains("$dynamicRef") &&
+        !schema->contains("allOf") && !schema->contains("anyOf") &&
+        !schema->contains("oneOf") && !schema->contains("if") &&
+        !schema->contains("patternProperties") &&
+        (!schema->contains("additionalProperties") || (*schema)["additionalProperties"] == false);
 
     contract.parameters.reserve(properties->size());
     for (const auto& [parameter_name, property] : properties->items()) {
@@ -210,14 +218,12 @@ void append_tool_contract(Contract& contracts, const Json& definition) {
     const auto existing =
         std::find_if(contracts.tools.begin(), contracts.tools.end(),
                      [&](const auto& tool) { return tool.name == compiled.name; });
-    if (existing == contracts.tools.end()) {
-        contracts.tools.push_back(std::move(compiled));
-        return;
+    if (existing != contracts.tools.end()) {
+        existing->declared_once = false;
+        existing->unambiguous = existing->unambiguous && same_contract(*existing, compiled);
     }
-    if (existing->unambiguous && !same_contract(*existing, compiled)) {
-        existing->parameters.clear();
-        existing->unambiguous = false;
-    }
+    // Inference must consider each declaration, even when exact-name lookup uses the first.
+    contracts.tools.push_back(std::move(compiled));
 }
 
 const Contract::Tool* find_tool_contract(const Contract& contract, std::string_view tool_name) {
@@ -408,6 +414,17 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
     return {.json_value = encode_json_string(value)};
 }
 
+const Contract::Tool* find_shell_contract(const Contract& contract, std::size_t max_name_length) {
+    if (!valid_function_name("exec_command", max_name_length)) { return nullptr; }
+    const auto* tool = find_tool_contract(contract, "exec_command");
+    if (tool == nullptr || !tool->unambiguous || !tool->declared_once) { return nullptr; }
+    const auto* cmd = find_parameter_contract(*tool, "cmd");
+    return cmd != nullptr && cmd->policy == NormalizationPolicy::DeclaredTypes &&
+                   cmd->types.bits == type_bit(SchemaType::String)
+               ? tool
+               : nullptr;
+}
+
 class QwenToolRegionParser {
 public:
     QwenToolRegionParser(std::string_view text, std::size_t max_name_length,
@@ -443,10 +460,62 @@ private:
     FallbackReason parse_tool_call(std::size_t& pos, RawToolCall& call) const {
         if (!consume(pos, kToolOpen)) { return FallbackReason::MalformedStructure; }
         skip_format_whitespace(text_, pos);
+        if (starts_with_at(text_, pos, kParamOpen)) {
+            const FallbackReason failure = parse_parameters(pos, call, kToolClose);
+            if (failure != FallbackReason::None) { return failure; }
+            return recover_nameless_call(call);
+        }
         const FallbackReason failure = parse_function(pos, call);
         if (failure != FallbackReason::None) { return failure; }
         skip_format_whitespace(text_, pos);
         return consume(pos, kToolClose) ? FallbackReason::None : FallbackReason::MalformedStructure;
+    }
+
+    FallbackReason recover_nameless_call(RawToolCall& call) const {
+        for (const auto& parameter : call.parameters) {
+            for (const auto marker :
+                 {kToolOpen, kToolClose, kFunctionOpen, kFunctionClose, kParamOpen, kParamClose}) {
+                if (parameter.value.find(marker) != std::string_view::npos) {
+                    return FallbackReason::MalformedStructure;
+                }
+            }
+        }
+        const auto* shell = find_shell_contract(contract_, max_name_length_);
+        if (!contract_.enforce_declared_names || shell == nullptr ||
+            !shell->parameter_names_known) {
+            return FallbackReason::UndeclaredTool;
+        }
+
+        const auto cmd = std::find_if(call.parameters.begin(), call.parameters.end(),
+                                      [](const RawParameter& param) { return param.name == "cmd"; });
+        if (cmd == call.parameters.end() || trim_format_whitespace(cmd->value).empty()) {
+            return FallbackReason::UndeclaredTool;
+        }
+
+        for (const auto& raw : call.parameters) {
+            const auto* parameter = find_parameter_contract(*shell, raw.name);
+            if (parameter == nullptr || parameter->policy != NormalizationPolicy::DeclaredTypes ||
+                normalize_declared_parameter(raw.value, parameter->types).disposition !=
+                    ParameterNormalization::Emitted) {
+                return FallbackReason::UndeclaredTool;
+            }
+        }
+
+        for (const auto& other : contract_.tools) {
+            if (&other == shell) { continue; }
+            if (!other.parameter_names_known ||
+                std::all_of(call.parameters.begin(), call.parameters.end(), [&](const auto& raw) {
+                    const auto* parameter = find_parameter_contract(other, raw.name);
+                    return parameter != nullptr &&
+                           (parameter->policy == NormalizationPolicy::Legacy ||
+                            normalize_declared_parameter(raw.value, parameter->types).disposition ==
+                                ParameterNormalization::Emitted);
+                })) {
+                return FallbackReason::UndeclaredTool;
+            }
+        }
+        call.name = shell->name;
+        return FallbackReason::None;
     }
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) const {
@@ -460,15 +529,32 @@ private:
         if (!valid_function_name(call.name, max_name_length_)) {
             return FallbackReason::InvalidToolName;
         }
-        if (contract_.enforce_declared_names &&
-            find_tool_contract(contract_, call.name) == nullptr) {
-            return FallbackReason::UndeclaredTool;
+        const bool needs_alias = contract_.enforce_declared_names &&
+                                 find_tool_contract(contract_, call.name) == nullptr;
+        const Contract::Tool* alias = nullptr;
+        if (needs_alias) {
+            if (call.name == "exec") { alias = find_shell_contract(contract_, max_name_length_); }
+            if (alias == nullptr) { return FallbackReason::UndeclaredTool; }
         }
         pos = name_end + 1;
 
+        const FallbackReason failure = parse_parameters(pos, call, kFunctionClose);
+        if (failure != FallbackReason::None) { return failure; }
+        if (alias != nullptr) {
+            if (std::none_of(call.parameters.begin(), call.parameters.end(),
+                             [](const RawParameter& param) { return param.name == "cmd"; })) {
+                return FallbackReason::UndeclaredTool;
+            }
+            call.name = alias->name;
+        }
+        return FallbackReason::None;
+    }
+
+    FallbackReason parse_parameters(std::size_t& pos, RawToolCall& call,
+                                    std::string_view close) const {
         for (;;) {
             skip_format_whitespace(text_, pos);
-            if (consume(pos, kFunctionClose)) { return FallbackReason::None; }
+            if (consume(pos, close)) { return FallbackReason::None; }
             const FallbackReason failure = parse_parameter(pos, call);
             if (failure != FallbackReason::None) { return failure; }
         }
@@ -674,13 +760,17 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     return visible;
 }
 
-ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
+ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(bool capacity_limited) {
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     finished_ = true;
     if (!contract_) { return {}; }
 
     ParsedToolCallOutput parsed =
         parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_);
+    if (capacity_limited && saw_tool_marker_ && !parsed.is_tool_call_response) {
+        tool_region_.clear();
+        return Terminal{.content = {}, .tool_calls = {}, .diagnostics = parsed.diagnostics};
+    }
     if (saw_tool_marker_ && parsed.is_tool_call_response) {
         trailing_whitespace_.clear();
         tool_region_.clear();
@@ -691,7 +781,8 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
     }
 
     std::string tail = std::move(trailing_whitespace_);
-    tail.append(kToolOpen.substr(0, marker_prefix_bytes_));
+    const auto marker_prefix = kToolOpen.substr(0, marker_prefix_bytes_);
+    if (!capacity_limited || !marker_prefix.starts_with("<tool")) { tail.append(marker_prefix); }
     marker_prefix_bytes_ = 0;
     tail += tool_region_;
     tool_region_.clear();
