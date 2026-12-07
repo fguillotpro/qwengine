@@ -36,10 +36,9 @@ struct Fp8ShapeEntry {
 // tiled A16 GEMM above it.
 inline constexpr std::int32_t kFp8A16MaxVerifyTokens = 16;
 
-// Auto keeps BF16 activations (A16) at every T on every shape: A8's per-token E4M3 activations
-// add 1-4% rms per projection (measured on the 8192-token golden: mean KLD 0.049 with A8 prefill
-// vs 0.034 with A16), while the A16 GEMM stays within 1.3-2.0x of A8 at T = 4096 (rule: keep A16
-// unless > 2.5x slower). Fp8LinearPath::A8 remains available explicitly.
+// Shapes with kFp8AutoNeverA8 stay on BF16 activations (A16) at every T; main prefill shapes
+// switch to per-block-64 E4M3 activations (A8) at T >= 256 (1.4-2.2x faster at T = 4096,
+// +0.0039 KLD vs bf16/bf16 gold on 8192-tok Wikitext-2, ~4x tighter than per-token A8).
 inline constexpr std::int32_t kFp8AutoNeverA8 = std::numeric_limits<std::int32_t>::max();
 
 extern const Fp8ShapeEntry kFp8N12288K2048;

@@ -30,5 +30,5 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 const Fp8ShapeEntry kFp8N2048K512{
     2048, 512, kKind, launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16, Geometry>>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 128, Fp8A8DefaultSchedule>,
-    kFp8AutoNeverA8};
+    256};
 } // namespace qwengine::kernels::detail

@@ -248,6 +248,39 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             }
         };
 
+        static_assert((BK % 128) == 0, "fp8_mma_kernel requires BK divisible by 128");
+        constexpr int kSubBlocks = BK / 64;
+        float tile_acc[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+        auto flush_subblock = [&](int sub) {
+            const int kb        = k_tile * kSubBlocks + sub;
+            const float* sc_row = activation_scales + static_cast<std::int64_t>(kb) * tokens;
+            const int acc_tok   = lane >> 2;
+#pragma unroll
+            for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                const int tok0 = token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + acc_tok;
+                const int tok1 = tok0 + 8;
+                const float s0 = (FullTokens || tok0 < tokens) ? __ldg(sc_row + tok0) : 0.0F;
+                const float s1 = (FullTokens || tok1 < tokens) ? __ldg(sc_row + tok1) : 0.0F;
+#pragma unroll
+                for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                    accumulators[mma_token][mma_row][0] =
+                        fmaf(tile_acc[mma_token][mma_row][0], s0, accumulators[mma_token][mma_row][0]);
+                    accumulators[mma_token][mma_row][1] =
+                        fmaf(tile_acc[mma_token][mma_row][1], s0, accumulators[mma_token][mma_row][1]);
+                    accumulators[mma_token][mma_row][2] =
+                        fmaf(tile_acc[mma_token][mma_row][2], s1, accumulators[mma_token][mma_row][2]);
+                    accumulators[mma_token][mma_row][3] =
+                        fmaf(tile_acc[mma_token][mma_row][3], s1, accumulators[mma_token][mma_row][3]);
+                    if constexpr (kSubBlocks > 1) {
+                        tile_acc[mma_token][mma_row][0] = 0.0F;
+                        tile_acc[mma_token][mma_row][1] = 0.0F;
+                        tile_acc[mma_token][mma_row][2] = 0.0F;
+                        tile_acc[mma_token][mma_row][3] = 0.0F;
+                    }
+                }
+            }
+        };
+
         if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
             unsigned a_fragments[2][Schedule::kMmaTokens][4];
             unsigned b_fragments[2][Schedule::kMmaRows][2];
@@ -263,15 +296,16 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 #pragma unroll
                     for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
                         mma_fp8_e4m3(
-                            accumulators[mma_token][mma_row][0],
-                            accumulators[mma_token][mma_row][1],
-                            accumulators[mma_token][mma_row][2],
-                            accumulators[mma_token][mma_row][3], a_fragments[slot][mma_token][0],
+                            tile_acc[mma_token][mma_row][0],
+                            tile_acc[mma_token][mma_row][1],
+                            tile_acc[mma_token][mma_row][2],
+                            tile_acc[mma_token][mma_row][3], a_fragments[slot][mma_token][0],
                             a_fragments[slot][mma_token][1], a_fragments[slot][mma_token][2],
                             a_fragments[slot][mma_token][3], b_fragments[slot][mma_row][0],
                             b_fragments[slot][mma_row][1]);
                     }
                 }
+                if ((k_step & 1) == 1) { flush_subblock(k_step >> 1); }
             }
         } else {
             unsigned a_fragments[Schedule::kMmaTokens][4];
@@ -283,15 +317,16 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                     for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                        mma_fp8_e4m3(accumulators[mma_token][mma_row][0],
-                                     accumulators[mma_token][mma_row][1],
-                                     accumulators[mma_token][mma_row][2],
-                                     accumulators[mma_token][mma_row][3], a_fragments[mma_token][0],
+                        mma_fp8_e4m3(tile_acc[mma_token][mma_row][0],
+                                     tile_acc[mma_token][mma_row][1],
+                                     tile_acc[mma_token][mma_row][2],
+                                     tile_acc[mma_token][mma_row][3], a_fragments[mma_token][0],
                                      a_fragments[mma_token][1], a_fragments[mma_token][2],
                                      a_fragments[mma_token][3], b_fragments[mma_row][0],
                                      b_fragments[mma_row][1]);
                     }
                 }
+                if ((k_step & 1) == 1) { flush_subblock(k_step >> 1); }
             }
         }
 
@@ -311,24 +346,16 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         const int token0 =
             token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + accumulator_token;
         const int token1 = token0 + 8;
-        const float activation_scale0 =
-            (FullTokens || token0 < tokens) ? activation_scales[token0] : 0.0F;
-        const float activation_scale1 =
-            (FullTokens || token1 < tokens) ? activation_scales[token1] : 0.0F;
 #pragma unroll
         for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
             const int local_row0  = warp_row * Schedule::kWarpRows + mma_row * 8 + accumulator_row;
             const int parent_row0 = row_policy.weight_row(row_begin, local_row0);
             const std::uint32_t scale_bits = load_vec<std::uint32_t>(weight_scales + parent_row0);
             const float2 weight_scale      = bf16x2_bits_to_float2(scale_bits);
-            const float value00 =
-                accumulators[mma_token][mma_row][0] * activation_scale0 * weight_scale.x;
-            const float value01 =
-                accumulators[mma_token][mma_row][1] * activation_scale0 * weight_scale.y;
-            const float value10 =
-                accumulators[mma_token][mma_row][2] * activation_scale1 * weight_scale.x;
-            const float value11 =
-                accumulators[mma_token][mma_row][3] * activation_scale1 * weight_scale.y;
+            const float value00 = accumulators[mma_token][mma_row][0] * weight_scale.x;
+            const float value01 = accumulators[mma_token][mma_row][1] * weight_scale.y;
+            const float value10 = accumulators[mma_token][mma_row][2] * weight_scale.x;
+            const float value11 = accumulators[mma_token][mma_row][3] * weight_scale.y;
             store_vec(shared_output + (token0 - token_begin) * output_stride + local_row0,
                       make_float2(value00, value01));
             store_vec(shared_output + (token1 - token_begin) * output_stride + local_row0,
