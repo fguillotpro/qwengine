@@ -29,8 +29,10 @@ constexpr int kIdxRotaryPairs      = 16;                // lanes 0..15: dims 0..
 // RMSNorm (eps 1e-6, FP32 multiplier) of one 128-wide row held as pairs (lane, lane + 32), BF16
 // rounding, then NeoX RoPE of dims [0, 64) (the step-0 pairs) at `position`, BF16 rounding.
 __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* weight,
-                                                  std::int32_t position, int lane,
-                                                  __nv_bfloat162 (&out)[2]) {
+                                                  std::int32_t position, int mrope_idx,
+                                                  const std::int32_t* __restrict__ mrope_pos,
+                                                  std::int32_t mrope_ld, std::int32_t rope_delta,
+                                                  int lane, __nv_bfloat162 (&out)[2]) {
     float sum = 0.0f;
 #pragma unroll
     for (int s = 0; s < 2; ++s) sum = __fadd_rn(sum, __fmaf_rn(x[s].x, x[s].x, __fmul_rn(x[s].y, x[s].y)));
@@ -43,8 +45,12 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
     }
     const int frequency = 2 * (lane & (kIdxRotaryPairs - 1));
     float s0, c0, s1, c1;
-    qsa_rope_sincos(position, frequency, &s0, &c0);
-    qsa_rope_sincos(position, frequency + 1, &s1, &c1);
+    qsa_rope_sincos(
+        qsa_rope_position(position, mrope_idx, frequency, mrope_pos, mrope_ld, rope_delta),
+        frequency, &s0, &c0);
+    qsa_rope_sincos(
+        qsa_rope_position(position, mrope_idx, frequency + 1, mrope_pos, mrope_ld, rope_delta),
+        frequency + 1, &s1, &c1);
     const float2 own     = __bfloat1622float2(out[0]);
     const float2 partner = make_float2(__shfl_xor_sync(kFullWarpMask, own.x, kIdxRotaryPairs),
                                        __shfl_xor_sync(kFullWarpMask, own.y, kIdxRotaryPairs));
@@ -60,6 +66,8 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
 // [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
 __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __restrict__ idx,
                                             std::int32_t p0, std::int32_t tokens,
+                                            const std::int32_t* __restrict__ mrope_pos,
+                                            std::int32_t mrope_ld, std::int32_t rope_delta,
                                             const float2* __restrict__ q_norm,
                                             const float2* __restrict__ k_norm,
                                             const __nv_bfloat16* __restrict__ ring,
@@ -73,7 +81,7 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
             idx + static_cast<std::int64_t>(token) * qsa::kIdxLd + head * qsa::kIdxDim);
         float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
         __nv_bfloat162 out[2];
-        idx_norm_rope_row(x, q_norm, p0 + token, lane, out);
+        idx_norm_rope_row(x, q_norm, p0 + token, token, mrope_pos, mrope_ld, rope_delta, lane, out);
         auto* dst = reinterpret_cast<__nv_bfloat162*>(q_idx + static_cast<std::int64_t>(row) *
                                                                   qsa::kIdxDim);
         dst[lane]      = out[0];
@@ -106,7 +114,10 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
         x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
     }
     __nv_bfloat162 out[2];
-    idx_norm_rope_row(x, k_norm, block * qsa::kBlock, lane, out);
+    const int blk_pos       = block * qsa::kBlock;
+    const int blk_mrope_idx = (blk_pos >= p0) ? (blk_pos - p0) : tokens;
+    idx_norm_rope_row(x, k_norm, blk_pos, blk_mrope_idx, mrope_pos, mrope_ld, rope_delta, lane,
+                      out);
     auto* dst = reinterpret_cast<__nv_bfloat162*>(block_keys +
                                                   static_cast<std::int64_t>(block) * qsa::kIdxDim);
     dst[lane]      = out[0];
@@ -136,26 +147,30 @@ __device__ __forceinline__ void ring_update(const __nv_bfloat16* __restrict__ id
 template <bool SingleCta>
 __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
-    std::int32_t tokens, const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
-    __nv_bfloat16* __restrict__ ring, __nv_bfloat16* __restrict__ block_keys,
-    __nv_bfloat16* __restrict__ q_idx) {
+    std::int32_t tokens, const std::int32_t* __restrict__ mrope_pos, std::int32_t mrope_ld,
+    const std::int32_t* __restrict__ rope_delta_dev, const float2* __restrict__ q_norm,
+    const float2* __restrict__ k_norm, __nv_bfloat16* __restrict__ ring,
+    __nv_bfloat16* __restrict__ block_keys, __nv_bfloat16* __restrict__ q_idx) {
     pdl_trigger();
     pdl_wait();
-    idx                 = pdl_coherent(idx);
-    const int warp      = static_cast<int>(threadIdx.x) >> 5;
-    const int lane      = static_cast<int>(threadIdx.x) & 31;
-    const std::int32_t p0 = positions[0];
-    const int rows      = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
+    idx                           = pdl_coherent(idx);
+    const int warp                = static_cast<int>(threadIdx.x) >> 5;
+    const int lane                = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t p0         = positions[0];
+    const std::int32_t rope_delta = rope_delta_dev != nullptr ? *rope_delta_dev : 0;
+    const int rows                = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
     if constexpr (SingleCta) {
         for (int row = warp; row < rows; row += kPrepareWarps) {
-            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, block_keys, q_idx, lane);
+            prepare_row(row, idx, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm, k_norm, ring,
+                        block_keys, q_idx, lane);
         }
         __syncthreads();
         ring_update(idx, p0, tokens, ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32);
     } else {
         const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
         if (row < rows) {
-            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, block_keys, q_idx, lane);
+            prepare_row(row, idx, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm, k_norm, ring,
+                        block_keys, q_idx, lane);
         }
     }
 }
@@ -643,18 +658,21 @@ size_t indexer_state_bytes(int32_t capacity_tokens) {
 
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
-                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream) {
+                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
+                     const int32_t* mrope_pos, int32_t mrope_ld, const int32_t* rope_delta_dev) {
     if (tokens <= 0) return;
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     if (tokens <= kSingleCtaMaxTokens) {
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0, stream,
-                              idx, positions, tokens, qn, kn, ring, block_keys, q_idx));
+                              idx, positions, tokens, mrope_pos, mrope_ld, rope_delta_dev, qn, kn,
+                              ring, block_keys, q_idx));
     } else {
         const int max_rows = tokens * qsa::kIdxHeads + tokens / qsa::kBlock + 1;
         const int grid     = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(grid), dim3(kPrepareWarps * 32), 0,
-                              stream, idx, positions, tokens, qn, kn, ring, block_keys, q_idx));
+                              stream, idx, positions, tokens, mrope_pos, mrope_ld, rope_delta_dev,
+                              qn, kn, ring, block_keys, q_idx));
         CUDA_CHECK(pdl_launch(indexer_ring_update_kernel, dim3(1), dim3(256), 0, stream, idx,
                               positions, tokens, ring));
     }

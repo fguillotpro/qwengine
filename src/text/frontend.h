@@ -2,6 +2,7 @@
 // Structure follows cinference:src/models/qwen3_5/frontend/frontend.h (Apache-2.0, see NOTICE).
 #pragma once
 
+#include "text/image_processor.h"
 #include "text/output_session.h"
 
 #include <qwengine/types.h>
@@ -30,15 +31,29 @@ struct FrontendOptions {
     std::uint32_t max_context = 131072;
 };
 
+struct PreparedImage {
+    ProcessedImage image;
+    std::int32_t token_offset = 0;  // start offset of expanded <|image_pad|> run in token_ids
+    std::int32_t token_count  = 0;  // (grid_h/2) * (grid_w/2)
+};
+
 // Fully prepared prompt text (engine-independent).
 struct PreparedText {
     std::string rendered; // empty for prepare_tokens()
     std::vector<TokenId> token_ids;
+    std::vector<PreparedImage> images;
+    // Full-prompt 3D mRoPE positions (empty for text-only prompts; length == token_ids.size()).
+    std::vector<std::int32_t> mrope_t;
+    std::vector<std::int32_t> mrope_h;
+    std::vector<std::int32_t> mrope_w;
+    std::int32_t mrope_delta = 0;
     bool starts_in_reasoning = false;
     // Present iff the request declared tools; drives the streaming tool-call decoder.
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;
     bool allow_prefix_reuse = true;
     PromptPreparationStats stats;
+
+    [[nodiscard]] bool has_vision() const noexcept { return !images.empty(); }
 };
 
 class Frontend {

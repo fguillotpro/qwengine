@@ -14,6 +14,7 @@
 #include "model/forward.h"
 #include "model/loop_weights.h"
 #include "model/state.h"
+#include "model/vision_encoder.h"
 #include "model/weights.h"
 #include "model/workspace.h"
 
@@ -45,8 +46,35 @@ struct RuntimeOptions {
     int32_t loop_depth               = 0;  // 0 = adapter default, 1 = disabled, 2..3 = loop passes
     std::optional<float> loop_cd_omega;
     std::optional<bool> loop_cd_ref_first;
+    bool enable_vision               = true;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
+};
+
+struct VisionImageInput {
+    int32_t grid_h          = 0;
+    int32_t grid_w          = 0;
+    const uint16_t* patches = nullptr;  // host BF16 [grid_h * grid_w * 1536]
+    int32_t token_offset    = 0;        // prompt token offset of first <|image_pad|>
+    int32_t token_count     = 0;        // (grid_h/2) * (grid_w/2)
+};
+
+struct VisionPrefillInput {
+    // Full-prompt 3D mRoPE positions (length = prompt_len).
+    const int32_t* mrope_t             = nullptr;
+    const int32_t* mrope_h             = nullptr;
+    const int32_t* mrope_w             = nullptr;
+    int32_t prompt_len                 = 0;
+    int32_t rope_delta                 = 0;
+    // Pre-encoded GPU vision embeddings for uncached images beyond reused prefix.
+    const __nv_bfloat16* vision_embeds = nullptr;  // device [total_vision_tokens, 2048]
+    const int32_t* vision_token_pos    = nullptr;  // host [total_vision_tokens], ascending
+    int32_t total_vision_tokens        = 0;
+};
+
+struct EncodedVisionBatch {
+    const __nv_bfloat16* embeds = nullptr;  // device pointer owned by ModelRuntime
+    std::vector<int32_t> token_positions;   // host prompt token positions, ascending
 };
 
 struct PrefillHooks {
@@ -78,6 +106,11 @@ public:
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] const LoopWeights& loop_weights() const noexcept { return loop_weights_; }
     [[nodiscard]] bool has_loop() const noexcept { return loop_weights_.loaded(); }
+    [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
+    [[nodiscard]] std::size_t vision_vram_bytes() const noexcept {
+        return vision_encoder_ ? vision_encoder_->vram_bytes() : 0;
+    }
+    [[nodiscard]] VisionEncoder* vision_encoder() noexcept { return vision_encoder_.get(); }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
@@ -103,12 +136,19 @@ public:
     // New sequence: zero all state, position 0, n-gram history at sequence start.
     void reset_sequence();
     [[nodiscard]] int32_t position() const noexcept { return position_; }
+    [[nodiscard]] int32_t rope_delta() const noexcept { return rope_delta_; }
+    void set_rope_delta(int32_t delta) noexcept { rope_delta_ = delta; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
+
+    // Encodes all images whose token spans intersect [min_token_pos, inf) into a reusable GPU buffer.
+    EncodedVisionBatch encode_vision(std::span<const VisionImageInput> images,
+                                     int32_t min_token_pos = 0);
 
     // Eager prefill of `tokens` at the current position (chunks of prefill_chunk). When MTP is
     // enabled, the MTP layer runs over every prompt position whose next token is known.
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
-                 std::optional<int32_t> next_token = std::nullopt);
+                 std::optional<int32_t> next_token = std::nullopt,
+                 const VisionPrefillInput* vision  = nullptr);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
 
     // Next nonzero step sequence number (used by draft RNG).
@@ -131,7 +171,7 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks);
+                       const PrefillHooks* hooks, const VisionPrefillInput* vision);
 
     RuntimeOptions options_;
     ModelConfig config_;
@@ -141,6 +181,8 @@ private:
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
     LoopWeights loop_weights_;
+    std::unique_ptr<VisionEncoder> vision_encoder_;
+    DeviceBuffer vision_embed_buf_;
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;
     kernels::PleDeviceTable ple_device_table_{};
@@ -153,9 +195,10 @@ private:
     int32_t stage_slot_        = 0;
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};
-    int32_t position_  = 0;
-    int32_t last_rows_ = 0;
-    uint32_t seq_      = 0;
+    int32_t position_   = 0;
+    int32_t rope_delta_ = 0;
+    int32_t last_rows_  = 0;
+    uint32_t seq_       = 0;
 
     // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
     std::vector<uint8_t> dflash_in_draft_vocab_;

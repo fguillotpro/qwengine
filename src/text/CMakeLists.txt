@@ -19,9 +19,10 @@ add_library(qwengine_text STATIC
   tool_call_parser.cpp
   output_session.cpp
   prompt_lookup.cpp
+  image_processor.cpp
   frontend.cpp
 )
 qwengine_internal_includes(qwengine_text)
 target_include_directories(qwengine_text PUBLIC
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/third_party)
-target_link_libraries(qwengine_text PUBLIC qwengine_unicode ninfer_jinja qwengine::json)
+target_link_libraries(qwengine_text PUBLIC qwengine_unicode ninfer_jinja qwengine::json ${CMAKE_DL_LIBS})

@@ -215,8 +215,14 @@ private:
     std::unique_ptr<model::StepRunner> runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
     std::unique_ptr<engine::SessionStore> sessions_;
+    struct VisionSpan {
+        std::int32_t offset = 0;
+        std::int32_t count  = 0;
+        std::uint64_t hash  = 0;
+    };
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    std::vector<VisionSpan> seq_vision_;
     RuntimeStats local_;
 };
 
@@ -317,9 +323,10 @@ void Engine::Impl::start_runtime() {
         ro.kv = kernels::QsaKvFormat::BF16;
         break;
     }
-    ro.dense_bf16   = options.dense_bf16;
-    ro.mtp          = mtp;
-    ro.read_threads = options.read_threads;
+    ro.dense_bf16    = options.dense_bf16;
+    ro.mtp           = mtp;
+    ro.enable_vision = options.enable_vision;
+    ro.read_threads  = options.read_threads;
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
@@ -357,7 +364,7 @@ void Engine::Impl::start_runtime() {
     memory.device_free_at_start = free_before;
     memory.dense_weight_bytes   =
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
-        rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes();
+        rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes() + rt_->vision_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
@@ -490,8 +497,28 @@ void Engine::Impl::process(RequestState& rq) {
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp = engine::common_prefix(seq_, prompt);
-            reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
+            std::size_t lcp         = engine::common_prefix(seq_, prompt);
+            const auto& new_imgs    = rq.prompt.images;
+            const std::size_t min_i = std::min(seq_vision_.size(), new_imgs.size());
+            for (std::size_t i = 0; i < min_i; ++i) {
+                const auto& a        = seq_vision_[i];
+                const auto& b        = new_imgs[i];
+                const std::size_t sa = static_cast<std::size_t>(a.offset);
+                const std::size_t sb = static_cast<std::size_t>(b.token_offset);
+                if (sa >= lcp && sb >= lcp) break;
+                if (a.offset != b.token_offset || a.count != b.token_count ||
+                    a.hash != b.image.content_hash) {
+                    lcp = std::min(lcp, std::min(sa, sb));
+                    break;
+                }
+            }
+            if (seq_vision_.size() > min_i) {
+                lcp = std::min(lcp, static_cast<std::size_t>(seq_vision_[min_i].offset));
+            }
+            if (new_imgs.size() > min_i) {
+                lcp = std::min(lcp, static_cast<std::size_t>(new_imgs[min_i].token_offset));
+            }
+            reused = sessions_->restore_best(*rt_, lcp, prompt.size());
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -505,10 +532,16 @@ void Engine::Impl::process(RequestState& rq) {
         }
     } catch (...) {
         seq_.clear();
+        seq_vision_.clear();
         sessions_->clear();
         throw;
     }
     seq_.assign(prompt.begin(), prompt.end());
+    seq_vision_.clear();
+    seq_vision_.reserve(rq.prompt.images.size());
+    for (const auto& img : rq.prompt.images) {
+        seq_vision_.push_back(VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
+    }
     result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
@@ -578,10 +611,41 @@ void Engine::Impl::process(RequestState& rq) {
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
         try {
+            model::EncodedVisionBatch encoded_vision;
+            model::VisionPrefillInput vis_prefill;
+            const model::VisionPrefillInput* vis_ptr = nullptr;
+            if (rq.prompt.has_vision()) {
+                std::vector<model::VisionImageInput> vis_inputs;
+                vis_inputs.reserve(rq.prompt.images.size());
+                for (const auto& pimg : rq.prompt.images) {
+                    vis_inputs.push_back(model::VisionImageInput{
+                        .grid_h       = pimg.image.grid_h,
+                        .grid_w       = pimg.image.grid_w,
+                        .patches      = pimg.image.patches_bf16.data(),
+                        .token_offset = pimg.token_offset,
+                        .token_count  = pimg.token_count,
+                    });
+                }
+                encoded_vision                  = rt_->encode_vision(vis_inputs, reused);
+                vis_prefill.mrope_t             = rq.prompt.mrope_t.data();
+                vis_prefill.mrope_h             = rq.prompt.mrope_h.data();
+                vis_prefill.mrope_w             = rq.prompt.mrope_w.data();
+                vis_prefill.prompt_len          = n;
+                vis_prefill.rope_delta          = rq.prompt.mrope_delta;
+                vis_prefill.vision_embeds       = encoded_vision.embeds;
+                vis_prefill.vision_token_pos    = encoded_vision.token_positions.data();
+                vis_prefill.total_vision_tokens =
+                    static_cast<std::int32_t>(encoded_vision.token_positions.size());
+                vis_ptr = &vis_prefill;
+            }
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks);
+                         &hooks, std::nullopt, vis_ptr);
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
+            seq_vision_.erase(
+                std::remove_if(seq_vision_.begin(), seq_vision_.end(),
+                               [&](const VisionSpan& s) { return s.offset > cancelled.position; }),
+                seq_vision_.end());
             sessions_->drop_above(cancelled.position);
             local_.computed_prefill_tokens += std::uint64_t(cancelled.position - reused);
             result.finish_reason           = FinishReason::Cancelled;
@@ -735,6 +799,7 @@ void Engine::Impl::process(RequestState& rq) {
         sessions_->take(*rt_);  // generation end
     } catch (...) {
         seq_.clear();
+        seq_vision_.clear();
         sessions_->clear();
         throw;
     }

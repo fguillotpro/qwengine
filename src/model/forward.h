@@ -55,6 +55,14 @@ struct StepIo {
     const uint8_t* ple_rows        = nullptr;
     // Optional event recorded on `s` once ple_dequant finishes reading ple_rows.
     cudaEvent_t ple_done           = nullptr;
+    // Optional 3D mRoPE (multimodal prefill) and scalar decode rope_delta (post-vision decode).
+    const int32_t* mrope_pos       = nullptr;  // device [3][mrope_ld]
+    int32_t mrope_ld               = 0;
+    const int32_t* rope_delta_dev  = nullptr;  // device [1] (decode/verify graphs)
+    // Optional chunk-local vision embeddings scattered into ws.X right after embed_gather.
+    const __nv_bfloat16* vision_embeds = nullptr;  // device [vision_count][2048]
+    const int32_t* vision_chunk_pos = nullptr;  // device [vision_count] in [0, T)
+    int32_t vision_count           = 0;
 };
 
 struct ForwardContext {

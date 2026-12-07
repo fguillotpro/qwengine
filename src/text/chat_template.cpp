@@ -135,8 +135,22 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         }
         Json value{{"role", role_name(message.role)}};
         const auto pointer = "/messages/" + std::to_string(i);
-        value["content"]   = message.content;
-        tag(pointer + "/content");
+        if (!message.parts.empty()) {
+            Json parts_json = Json::array();
+            for (std::size_t j = 0; j < message.parts.size(); ++j) {
+                const auto& part = message.parts[j];
+                if (part.kind == MessagePart::Kind::ImageUrl) {
+                    parts_json.push_back(Json{{"type", "image_url"}});
+                } else {
+                    parts_json.push_back(Json{{"type", "text"}, {"text", part.text}});
+                    tag(pointer + "/content/" + std::to_string(j) + "/text");
+                }
+            }
+            value["content"] = std::move(parts_json);
+        } else {
+            value["content"] = message.content;
+            tag(pointer + "/content");
+        }
         if (!message.reasoning_content.empty()) {
             value["reasoning_content"] = message.reasoning_content;
             tag(pointer + "/reasoning_content");

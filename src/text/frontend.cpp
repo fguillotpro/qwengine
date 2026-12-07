@@ -3,7 +3,9 @@
 // cinference:src/runtime/contract/sampling.cpp @ 383e5db (Apache-2.0). See NOTICE.
 #include "text/frontend.h"
 
+#include "core/model_dims.h"
 #include "text/chat_template.h"
+#include "text/image_processor.h"
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 #include "text/unicode.h"
@@ -263,14 +265,112 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     PreparedText result;
     result.tool_call_output = build_tool_call_output_contract(input.options.tool_jsons,
                                                               !input.options.tool_jsons.empty());
+
+    // Collect any image URLs in message order and preprocess them on the caller thread.
+    std::vector<ProcessedImage> processed_images;
+    for (const auto& msg : input.messages) {
+        for (const auto& part : msg.parts) {
+            if (part.kind == MessagePart::Kind::ImageUrl) {
+                check_preparation_control(control, "image preprocessing");
+                processed_images.push_back(process_image_url(part.image_url));
+            }
+        }
+    }
+
     RenderedChat rendered      = impl_->render(input, control);
     const auto rendered_at     = Clock::now();
     result.starts_in_reasoning = rendered.starts_in_reasoning;
-    result.token_ids = impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
+    std::vector<TokenId> raw_ids =
+        impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
     check_preparation_control(control, "tokenization");
-    if (result.token_ids.size() > impl_->max_context) {
-        throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
+
+    if (processed_images.empty()) {
+        result.token_ids = std::move(raw_ids);
+        if (result.token_ids.size() > impl_->max_context) {
+            throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
+        }
+    } else {
+        // Expand each template-emitted <|image_pad|> (248056) into (grid_h/2)*(grid_w/2) copies.
+        std::size_t total_extra = 0;
+        for (const auto& img : processed_images) {
+            total_extra += static_cast<std::size_t>(std::max<std::int32_t>(0, img.num_tokens() - 1));
+        }
+        std::vector<TokenId> expanded;
+        expanded.reserve(raw_ids.size() + total_extra);
+        result.images.reserve(processed_images.size());
+
+        std::size_t img_idx = 0;
+        for (std::size_t i = 0; i < raw_ids.size(); ++i) {
+            const TokenId tok = raw_ids[i];
+            if (tok == dims::kImagePadToken) {
+                if (img_idx >= processed_images.size()) {
+                    throw std::invalid_argument(
+                        "prompt contains more <|image_pad|> placeholders than image parts");
+                }
+                const std::int32_t offset = static_cast<std::int32_t>(expanded.size());
+                const std::int32_t count  = processed_images[img_idx].num_tokens();
+                expanded.insert(expanded.end(), static_cast<std::size_t>(count),
+                                dims::kImagePadToken);
+                result.images.push_back(PreparedImage{
+                    .image        = std::move(processed_images[img_idx]),
+                    .token_offset = offset,
+                    .token_count  = count,
+                });
+                ++img_idx;
+            } else {
+                expanded.push_back(tok);
+            }
+            if (expanded.size() > impl_->max_context) {
+                throw_context_length_exceeded(expanded.size(), impl_->max_context);
+            }
+        }
+        if (img_idx != processed_images.size()) {
+            throw std::invalid_argument(
+                "chat template did not emit <|image_pad|> for every image part");
+        }
+        result.token_ids = std::move(expanded);
+
+        // Compute exact Qwen4-VL 3D mRoPE positions (matching HF / SGLang get_rope_index).
+        const std::int32_t total_len = static_cast<std::int32_t>(result.token_ids.size());
+        result.mrope_t.resize(static_cast<std::size_t>(total_len));
+        result.mrope_h.resize(static_cast<std::size_t>(total_len));
+        result.mrope_w.resize(static_cast<std::size_t>(total_len));
+        std::int32_t st            = 0;
+        std::int32_t max_pos_plus1 = 0;
+        for (const auto& pimg : result.images) {
+            const std::int32_t ed       = pimg.token_offset;
+            const std::int32_t text_len = ed - st;
+            for (std::int32_t i = 0; i < text_len; ++i) {
+                const std::int32_t p = max_pos_plus1 + i;
+                result.mrope_t[static_cast<std::size_t>(st + i)] = p;
+                result.mrope_h[static_cast<std::size_t>(st + i)] = p;
+                result.mrope_w[static_cast<std::size_t>(st + i)] = p;
+            }
+            const std::int32_t base = max_pos_plus1 + text_len;
+            const std::int32_t gh   = pimg.image.grid_h / dims::kVisionSpatialMerge;
+            const std::int32_t gw   = pimg.image.grid_w / dims::kVisionSpatialMerge;
+            std::int32_t idx        = ed;
+            for (std::int32_t h = 0; h < gh; ++h) {
+                for (std::int32_t w = 0; w < gw; ++w) {
+                    result.mrope_t[static_cast<std::size_t>(idx)] = base;
+                    result.mrope_h[static_cast<std::size_t>(idx)] = base + h;
+                    result.mrope_w[static_cast<std::size_t>(idx)] = base + w;
+                    ++idx;
+                }
+            }
+            max_pos_plus1 = base + std::max({std::int32_t(1), gh, gw});
+            st            = ed + pimg.token_count;
+        }
+        for (std::int32_t i = st; i < total_len; ++i) {
+            const std::int32_t p = max_pos_plus1 + (i - st);
+            result.mrope_t[static_cast<std::size_t>(i)] = p;
+            result.mrope_h[static_cast<std::size_t>(i)] = p;
+            result.mrope_w[static_cast<std::size_t>(i)] = p;
+        }
+        const std::int32_t final_max_plus1 = max_pos_plus1 + (total_len - st);
+        result.mrope_delta                 = final_max_plus1 - total_len;
     }
+
     result.rendered = std::move(rendered.text);
     const auto end  = Clock::now();
     result.stats.render_seconds   = std::chrono::duration<double>(rendered_at - start).count();
@@ -280,12 +380,9 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    check_preparation_control(control, "prompt preparation");
-    const RenderedChat rendered = impl_->render(input, control);
-    const auto count            = impl_->encode(rendered, SIZE_MAX).size();
-    check_preparation_control(control, "tokenization");
-    return static_cast<std::uint32_t>(
-        std::min<std::size_t>(count, std::numeric_limits<std::uint32_t>::max()));
+    return static_cast<std::uint32_t>(std::min<std::size_t>(
+        prepare(std::move(input), control).token_ids.size(),
+        std::numeric_limits<std::uint32_t>::max()));
 }
 
 std::string Frontend::render(const PromptInput& input, const PreparationControl& control) const {

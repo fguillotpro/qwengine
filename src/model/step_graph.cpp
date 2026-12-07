@@ -229,6 +229,7 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     io.positions       = in_dev_->positions;
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
+    io.rope_delta_dev  = &in_dev_->rope_delta;
     fwd.embed(io, s);
     fwd.all_layers(io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -384,6 +385,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                                std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
+    in_host_->rope_delta     = rt_.rope_delta();
 
     auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {

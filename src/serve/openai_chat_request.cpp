@@ -287,9 +287,36 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
                 bad_request("refusal content part must contain a string refusal", "messages");
             }
             parsed.text = part.at("refusal").get<std::string>();
-        } else if (type == "image_url" || type == "video_url" || type == "input_audio") {
+        } else if (type == "image_url" || type == "image") {
+            std::string url;
+            if (part.contains("image_url")) {
+                const Json& img = part.at("image_url");
+                if (img.is_string()) {
+                    url = img.get<std::string>();
+                } else if (img.is_object() && img.contains("url") && img.at("url").is_string()) {
+                    url = img.at("url").get<std::string>();
+                } else {
+                    bad_request("image_url content part must contain a string image_url.url",
+                                "messages");
+                }
+            } else if (part.contains("url") && part.at("url").is_string()) {
+                url = part.at("url").get<std::string>();
+            } else if (part.contains("image") && part.at("image").is_string()) {
+                url = part.at("image").get<std::string>();
+            } else if (part.contains("base64") && part.at("base64").is_string()) {
+                url = "data:image/png;base64," + part.at("base64").get<std::string>();
+            } else {
+                bad_request("image content part must contain image_url.url, url, image, or base64",
+                            "messages");
+            }
+            if (url.empty()) {
+                bad_request("image_url must not be empty", "messages");
+            }
+            parsed.is_image  = true;
+            parsed.image_url = std::move(url);
+        } else if (type == "video_url" || type == "input_audio") {
             bad_request("content type '" + type +
-                            "' is not supported: qwengine serves Qwen4-35B-A3B text-only",
+                            "' is not supported by qwengine (supported: text, image_url)",
                         "messages", "modality_not_supported");
         } else {
             bad_request("content type '" + type + "' is not supported", "messages",

@@ -10,6 +10,7 @@
 #include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
+#include "kernels/vision/vision.h"
 #include "model/step_kernels.h"
 
 #include <algorithm>
@@ -102,6 +103,9 @@ void Forward::dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
 void Forward::embed(const StepIo& io, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     k::embed_gather(ctx_.weights->embedding().device, io.tokens, io.T, ws.X, nullptr, s);
+    if (io.vision_count > 0 && io.vision_embeds != nullptr && io.vision_chunk_pos != nullptr) {
+        k::vision_embed_scatter(io.vision_embeds, io.vision_chunk_pos, io.vision_count, ws.X, s);
+    }
 }
 
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
@@ -244,19 +248,21 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     if (aux) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, aux);
+                           st.block_keys, ws.q_idx, aux, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, aux);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s);
+                                  ws.k, s, io.mrope_pos, io.mrope_ld, io.rope_delta_dev);
     if (aux) {
         join_aux(s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, s);
+                           st.block_keys, ws.q_idx, s, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, s);
     }
@@ -507,17 +513,19 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     if (aux2) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux2);
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, aux2);
+                           st.block_keys, ws.q_idx, aux2, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     if (!aux2) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s);
+                                  ws.k, s, io.mrope_pos, io.mrope_ld, io.rope_delta_dev);
     if (aux2) {
         join_aux(s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                           st.block_keys, ws.q_idx, s);
+                           st.block_keys, ws.q_idx, s, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
     }
 }
 

@@ -44,7 +44,9 @@ struct RequestLimits {
 };
 
 struct ContentPart {
+    bool is_image = false;
     std::string text;
+    std::string image_url;
     std::string type_raw; // original wire "type" string for diagnostics
 };
 
