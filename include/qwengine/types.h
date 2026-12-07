@@ -26,6 +26,7 @@ enum class KvCacheStorage : std::uint8_t {
     K8V8,
     K8V4,
     BF16,
+    K4V4,
 };
 
 [[nodiscard]] constexpr std::string_view kv_cache_storage_name(KvCacheStorage storage) noexcept {
@@ -34,6 +35,8 @@ enum class KvCacheStorage : std::uint8_t {
         return "k8v8";
     case KvCacheStorage::K8V4:
         return "k8v4";
+    case KvCacheStorage::K4V4:
+        return "k4v4";
     case KvCacheStorage::BF16:
         return "bf16";
     }

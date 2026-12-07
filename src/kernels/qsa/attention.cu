@@ -103,6 +103,8 @@ struct Elem<QsaKvFormat::K8V4> {
 };
 template <>
 struct Elem<QsaKvFormat::K8V8> : Elem<QsaKvFormat::K8V4> {};
+template <>
+struct Elem<QsaKvFormat::K4V4> : Elem<QsaKvFormat::K8V4> {};
 
 struct KvPlanes {
     const void* k;
@@ -225,6 +227,66 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                 __half* dst = (operand == 0 ? sk : sv) + key * kStride + part * 16;
                 store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
                 store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
+            }
+        }
+    } else if constexpr (Format == QsaKvFormat::K4V4) {
+        const auto* k_codes  = static_cast<const std::uint8_t*>(cache.k);
+        const auto* k_scales = static_cast<const std::uint8_t*>(cache.k_scale);
+        const auto* v_codes  = static_cast<const std::uint8_t*>(cache.v);
+        const auto* v_scales = static_cast<const std::uint8_t*>(cache.v_scale);
+        constexpr int kParts = kD / 32;  // 32 codes (2 groups of 16) per 16B load
+        constexpr int kLoads = kChunkKeys * kParts / kThreads;  // 4 per operand
+        int4 kc[kLoads], vc[kLoads];
+        std::uint16_t ks[kLoads], vs[kLoads];
+        if (thread < kChunkKeys) {
+            kscale[thread] = (pos[thread] >= 0) ? 1.0f : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kParts;
+            const int part = idx % kParts;
+            const int p    = pos[key];
+            if (p >= 0) {
+                const int page = paged_kv_physical_page(p);
+                const int off  = p & kPagedKVPageMask;
+                const std::int64_t coff = kv_cache_nvfp4_code_index<Geometry>(page, kv_head, part * 32, off);
+                const std::int64_t soff = kv_cache_nvfp4_scale_index<Geometry>(page, kv_head, part * 2, off);
+                kc[j] = load_vec<int4>(k_codes + coff);
+                ks[j] = load_vec<std::uint16_t>(k_scales + soff);
+                vc[j] = load_vec<int4>(v_codes + coff);
+                vs[j] = load_vec<std::uint16_t>(v_scales + soff);
+            } else {
+                kc[j] = make_int4(0, 0, 0, 0);
+                vc[j] = make_int4(0, 0, 0, 0);
+                ks[j] = 0;
+                vs[j] = 0;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            const int idx  = thread + j * kThreads;
+            const int key  = idx / kParts;
+            const int part = idx % kParts;
+            {
+                const auto* bytes = reinterpret_cast<const std::uint8_t*>(&kc[j]);
+                const auto lo = kv_cache_nvfp4_dequant_f16x16(bytes, static_cast<std::uint8_t>(ks[j] & 0xff));
+                const auto hi = kv_cache_nvfp4_dequant_f16x16(bytes + 8, static_cast<std::uint8_t>(ks[j] >> 8));
+                __half* dst = sk + key * kStride + part * 32;
+                store_vec(dst, lo.lo);
+                store_vec(dst + 8, lo.hi);
+                store_vec(dst + 16, hi.lo);
+                store_vec(dst + 24, hi.hi);
+            }
+            {
+                const auto* bytes = reinterpret_cast<const std::uint8_t*>(&vc[j]);
+                const auto lo = kv_cache_nvfp4_dequant_f16x16(bytes, static_cast<std::uint8_t>(vs[j] & 0xff));
+                const auto hi = kv_cache_nvfp4_dequant_f16x16(bytes + 8, static_cast<std::uint8_t>(vs[j] >> 8));
+                __half* dst = sv + key * kStride + part * 32;
+                store_vec(dst, lo.lo);
+                store_vec(dst + 8, lo.hi);
+                store_vec(dst + 16, hi.lo);
+                store_vec(dst + 24, hi.hi);
             }
         }
     } else {
@@ -828,6 +890,8 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, false>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, true>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V8, false>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K4V4, true>),
+            reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K4V4, false>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, true>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, false>),
         };
@@ -852,6 +916,9 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                                   part_o, part_ml, out, stream);
     } else if (cache.format == QsaKvFormat::K8V8) {
         launch<QsaKvFormat::K8V8>(cache, q, qkv, positions, selected, counts, tokens, splits,
+                                  part_o, part_ml, out, stream);
+    } else if (cache.format == QsaKvFormat::K4V4) {
+        launch<QsaKvFormat::K4V4>(cache, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream);
     } else {
         launch<QsaKvFormat::BF16>(cache, q, qkv, positions, selected, counts, tokens, splits,

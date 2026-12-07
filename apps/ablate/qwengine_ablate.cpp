@@ -153,6 +153,7 @@ CliArgs parse_args(int argc, char** argv) {
             const std::string v = need("--kv");
             if (v == "k8v8") args.kv = qwengine::kernels::QsaKvFormat::K8V8;
             else if (v == "k8v4") args.kv = qwengine::kernels::QsaKvFormat::K8V4;
+            else if (v == "k4v4") args.kv = qwengine::kernels::QsaKvFormat::K4V4;
             else if (v == "bf16") args.kv = qwengine::kernels::QsaKvFormat::BF16;
             else throw std::invalid_argument("unknown --kv: " + v);
         } else if (a == "--dense-bf16") {

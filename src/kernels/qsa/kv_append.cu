@@ -51,6 +51,29 @@ __device__ __forceinline__ void append_fp8_row(const __nv_bfloat16* __restrict__
     }
 }
 
+__device__ __forceinline__ void append_nvfp4_row(const __nv_bfloat16* __restrict__ row,
+                                                 std::uint8_t* __restrict__ cache_codes,
+                                                 std::uint8_t* __restrict__ cache_scales,
+                                                 int kv_head, int physical_page, int page_offset,
+                                                 int lane, float* scratch) {
+    float values[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(row[lane + 32 * r]);
+    normalized_hadamard_d256_inplace(values, lane);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) scratch[lane + 32 * r] = values[r];
+    __syncwarp();
+    if (lane < kKVCacheNvfp4Groups) {
+        const auto quantized = kv_cache_nvfp4_quantize_group16(scratch + lane * kKVCacheNvfp4Group);
+        const std::int64_t code_offset = kv_cache_nvfp4_code_index<Geometry>(
+            physical_page, kv_head, lane * kKVCacheNvfp4Group, page_offset);
+        store_vec(cache_codes + code_offset, make_uint2(quantized.codes_lo, quantized.codes_hi));
+        cache_scales[kv_cache_nvfp4_scale_index<Geometry>(physical_page, kv_head, lane, page_offset)] =
+            quantized.scale;
+    }
+    __syncwarp();
+}
+
 // Asymmetric K8V4 row: K uses the row-256 E4M3 codec, V the group-16 packed E2M1 codec; both
 // operands receive the fixed FP32 normalized Hadamard rotation first.
 __device__ __forceinline__ void append_k8v4_row(const __nv_bfloat16* __restrict__ k_row,
@@ -62,22 +85,35 @@ __device__ __forceinline__ void append_k8v4_row(const __nv_bfloat16* __restrict_
                                                 int physical_page, int page_offset, int lane,
                                                 float* scratch) {
     append_fp8_row(k_row, cache_k, scale_k, kv_head, physical_page, page_offset, lane);
-    float values[8];
+    append_nvfp4_row(v_row, cache_v, scale_v, kv_head, physical_page, page_offset, lane, scratch);
+}
 
-#pragma unroll
-    for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(v_row[lane + 32 * r]);
-    normalized_hadamard_d256_inplace(values, lane);
-#pragma unroll
-    for (int r = 0; r < 8; ++r) scratch[lane + 32 * r] = values[r];
-    __syncwarp();
-    if (lane < kKVCacheNvfp4Groups) {
-        const auto quantized = kv_cache_nvfp4_quantize_group16(scratch + lane * kKVCacheNvfp4Group);
-        const std::int64_t code_offset = kv_cache_nvfp4_code_index<Geometry>(
-            physical_page, kv_head, lane * kKVCacheNvfp4Group, page_offset);
-        store_vec(cache_v + code_offset, make_uint2(quantized.codes_lo, quantized.codes_hi));
-        scale_v[kv_cache_nvfp4_scale_index<Geometry>(physical_page, kv_head, lane, page_offset)] =
-            quantized.scale;
-    }
+// Symmetric K4V4: both K and V use Hadamard-rotated group-16 NVFP4 (288 B/head = 5.625 GiB @ 1M ctx).
+__launch_bounds__(kWarps * 32) __global__
+    void qsa_kv_append_k4v4_kernel(const __nv_bfloat16* __restrict__ k,
+                                   const __nv_bfloat16* __restrict__ v, std::int64_t v_ld,
+                                   const std::int32_t* __restrict__ positions,
+                                   std::uint8_t* __restrict__ cache_k,
+                                   std::uint8_t* __restrict__ cache_v,
+                                   std::uint8_t* __restrict__ scale_k,
+                                   std::uint8_t* __restrict__ scale_v, std::int32_t tokens) {
+    __shared__ float scratch[kWarps][qsa::kHeadDim];
+    pdl_trigger();
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int unit = static_cast<int>(blockIdx.x) * kWarps + warp;
+    if (unit >= tokens * qsa::kKvHeads) return;
+    const int kv_head  = unit % qsa::kKvHeads;
+    const int token    = unit / qsa::kKvHeads;
+    const int position = positions[token];
+    const int page     = paged_kv_physical_page(position);
+    const int offset   = position & kPagedKVPageMask;
+    pdl_wait();
+    append_nvfp4_row(pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) *
+                                           qsa::kHeadDim,
+                     cache_k, scale_k, kv_head, page, offset, lane, scratch[warp]);
+    append_nvfp4_row(pdl_coherent(v) + static_cast<std::int64_t>(token) * v_ld + kv_head * qsa::kHeadDim,
+                     cache_v, scale_v, kv_head, page, offset, lane, scratch[warp]);
 }
 
 // Programmatic dependents (pdl.cuh): K and V are read after pdl_wait() through coherent loads.
@@ -263,6 +299,7 @@ size_t qsa_kv_bytes_per_token(QsaKvFormat format) {
     switch (format) {
     case QsaKvFormat::K8V4: return 2u * 402u;  // per head: K 256 + 2 B scale, V 128 + 16 scales
     case QsaKvFormat::K8V8: return 2u * 516u;  // per head: K 256 + 2 B scale, V 256 + 2 B scale
+    case QsaKvFormat::K4V4: return 2u * 288u;  // per head: K 128 + 16 scales, V 128 + 16 scales
     case QsaKvFormat::BF16: return 2u * 2u * 256u * 2u;
     }
     throw std::invalid_argument("qsa kv: unknown format");
@@ -279,6 +316,7 @@ std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tok
     std::array<std::size_t, 4> unit{};
     if (format == QsaKvFormat::K8V4) unit = {256, 2, 128, 16};
     else if (format == QsaKvFormat::K8V8) unit = {256, 2, 256, 2};
+    else if (format == QsaKvFormat::K4V4) unit = {128, 16, 128, 16};
     else unit = {qsa::kHeadDim * 2, qsa::kHeadDim * 2, 0, 0};
     std::array<QsaKvPlane, 4> planes{};
     std::size_t offset = 0;
@@ -323,6 +361,12 @@ void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_b
                               v_ld, positions, static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v), static_cast<__half*>(cache.k_scale),
                               static_cast<__half*>(cache.v_scale), tokens));
+    } else if (cache.format == QsaKvFormat::K4V4) {
+        CUDA_CHECK(pdl_launch(qsa_kv_append_k4v4_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
+                              v_ld, positions, static_cast<std::uint8_t*>(cache.k),
+                              static_cast<std::uint8_t*>(cache.v),
+                              static_cast<std::uint8_t*>(cache.k_scale),
+                              static_cast<std::uint8_t*>(cache.v_scale), tokens));
     } else {
         CUDA_CHECK(pdl_launch(qsa_kv_append_bf16_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
                               v_ld, positions, static_cast<__nv_bfloat16*>(cache.k),

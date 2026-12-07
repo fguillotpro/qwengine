@@ -313,6 +313,9 @@ void Engine::Impl::start_runtime() {
     case KvCacheStorage::K8V4:
         ro.kv = kernels::QsaKvFormat::K8V4;
         break;
+    case KvCacheStorage::K4V4:
+        ro.kv = kernels::QsaKvFormat::K4V4;
+        break;
     case KvCacheStorage::BF16:
         ro.kv = kernels::QsaKvFormat::BF16;
         break;
