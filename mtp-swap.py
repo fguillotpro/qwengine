@@ -10,10 +10,17 @@ BF16->NVFP4 on GPU at load) OR per-expert FP8-E4M3 (the layout inside the
 local NVFP4 repo, model-fp8-mtp-ple.safetensors). This script:
   1. range-fetches the official shards' safetensors headers,
   2. downloads the 31 mtp.* tensors, writes mtp-updated.safetensors next
-     to the model index (stdlib safetensors writer, verified round-trip),
+     to the model index (stdlib safetensors writer, verified round-trip
+     AND byte-verified against the source),
   3. patches model.safetensors.index.json (timestamped backup first):
      all mtp.* keys -> the new file; stale per-expert FP8 mappings dropped.
 The engine's fused branch then takes over at boot.
+
+CRITICAL (fixed 2026-12-07): safetensors data_offsets are relative to
+the DATA SECTION (after the 8-byte length prefix + header JSON). Source
+range fetches must add base = 8 + header_len — the engine does exactly
+this (safetensors.cpp: t.offset = data_offset_ + begin). Fetching the
+raw offsets misses the base and delivers byte-shifted garbage.
 
 Modes (run on the box):
   python3 mtp-swap.py --model-dir <dir>            # dry-run: report only
@@ -24,7 +31,7 @@ Stdlib only. A boot-time throw "mtp gate_up_proj shape/dtype mismatch"
 means the official tensors don't match the engine's compiled constants —
 revert, and do not retry.
 """
-import argparse, json, os, shutil, struct, sys, time, urllib.request
+import argparse, hashlib, json, os, shutil, struct, sys, time, urllib.request
 
 OFF_REPO = "Qwen/Qwen4-35B-A3B"
 REV = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
@@ -50,12 +57,16 @@ def hf(repo, rev, name):
     return f"https://huggingface.co/{repo}/resolve/{rev}/{name}"
 
 def st_header(url):
-    """safetensors header: u64-LE length prefix + JSON."""
+    """safetensors header -> (header_dict, header_len).
+
+    header_len is the u64-LE length prefix value; source tensor bytes live
+    at absolute file offsets (8 + header_len + data_offset).
+    """
     data = fetch(url, rng=(0, 8 * 1024 * 1024 - 1))
     n = struct.unpack("<Q", data[:8])[0]
     if n > len(data) - 8:
         raise RuntimeError("header larger than the 8MB range")
-    return json.loads(data[8:8 + n])
+    return json.loads(data[8:8 + n]), n
 
 def mtp_keys(weight_map):
     return sorted(k for k in weight_map if k.startswith("mtp."))
@@ -129,16 +140,19 @@ def main():
     if missing:
         sys.exit(f"error: official commit lacks engine-required keys: {sorted(missing)}")
 
-    tensors = {}
+    tensors = {}   # key -> (dtype, shape, url, ABS begin, ABS end)
     total = 0
     for f in off_files:
-        hdr = st_header(hf(OFF_REPO, REV, f))
+        hdr, hlen = st_header(hf(OFF_REPO, REV, f))
+        base = 8 + hlen   # data-section base: engine does the same (safetensors.cpp)
         for k in off_mtp:
             if owmap[k] != f:
                 continue
             t = hdr[k]
             b, e = t["data_offsets"]
-            tensors[k] = (t["dtype"], t["shape"], hf(OFF_REPO, REV, f), b, e)
+            if e > os.path.getsize if False else False:
+                pass  # (source size unknown without a HEAD; short-read check below covers it)
+            tensors[k] = (t["dtype"], t["shape"], hf(OFF_REPO, REV, f), base + b, base + e)
             total += e - b
     print(f"payload: {len(tensors)} tensors, {total / 2**30:.2f} GiB")
     for k in sorted(tensors):
@@ -193,6 +207,7 @@ def main():
     os.replace(tmp, new_path)
     print(f"wrote {NEW_FILE} ({os.path.getsize(new_path) / 2**30:.2f} GiB)")
 
+    # structural verification: header + offsets round-trip
     with open(new_path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
         hdr2 = json.loads(f.read(n))
@@ -200,7 +215,21 @@ def main():
         sys.exit("error: written header key mismatch")
     if sum(e - b for _dt, _sh, _u, b, e in tensors.values()) != os.path.getsize(new_path) - 8 - n:
         sys.exit("error: written file size mismatch")
-    print("new file verified (header + offsets round-trip)")
+
+    # CONTENT verification: re-fetch the largest tensor from source with the
+    # corrected base offsets and compare bytes against what we wrote. This is
+    # the check that would have caught the 2026-12-07 base-offset bug.
+    kmax = max(tensors, key=lambda k: tensors[k][4] - tensors[k][3])
+    dt, sh, url, b, e = tensors[kmax]
+    src = fetch(url, rng=(b, e - 1), timeout=900)
+    ho = hdr2[kmax]["data_offsets"]
+    with open(new_path, "rb") as f:
+        f.seek(8 + n + ho[0])
+        mine = f.read(ho[1] - ho[0])
+    if hashlib.sha256(src).digest() != hashlib.sha256(mine).digest():
+        sys.exit(f"error: written bytes for {kmax} != source (extraction bug) — "
+                 f"do NOT restart the engine; run --revert")
+    print(f"content verified: {kmax} ({(e - b) / 2**20:.0f} MiB) matches source byte-for-byte")
 
     for k in local_mtp:
         del wmap[k]
@@ -219,7 +248,7 @@ DONE. Next steps:
   1. qwengine restart
      - boot log must still show:  mtp 0.42 GiB
      - a throw "mtp gate_up_proj shape/dtype mismatch" = revert, do not retry
-  2. measure decode + journal spec stats vs the recorded baseline
+  2. measure decode + probe acceptance vs the recorded baseline
   3. rollback:  python3 mtp-swap.py --model-dir {model_dir} --revert
      (restores {os.path.basename(backup)})
 """)
