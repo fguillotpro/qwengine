@@ -2,5 +2,5 @@
 #include "kernels/linear/fp8/shapes/k2048_store.cuh"
 namespace qwengine::kernels::detail {
 const Fp8ShapeEntry kFp8N9216K2048{9216, 2048, k2048_store::kKind, k2048_store::launch_a16<9216>,
-                                   k2048_store::launch_a8<9216, 32>, kFp8AutoNeverA8};
+                                   k2048_store::launch_a8<9216, 32>, 256};
 } // namespace qwengine::kernels::detail

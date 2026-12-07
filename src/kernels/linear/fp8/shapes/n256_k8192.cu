@@ -31,5 +31,5 @@ using GemmSmall = Fp8A16GemmSchedule<32, 32, 128, 32, 8, 2, 4, Cache::cg, Cache:
 const Fp8ShapeEntry kFp8N256K8192{
     256, 8192, kKind, launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16, Geometry>, GemmSmall, Gemm, 256>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64Schedule>,
-    kFp8AutoNeverA8};
+    256};
 } // namespace qwengine::kernels::detail

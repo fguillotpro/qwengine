@@ -9,6 +9,10 @@
 namespace qwengine::kernels::detail {
 using Fp8A8DefaultSchedule =
     Fp8MmaSchedule<64, 128, 128, 2, 4, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                   Fp8MmaRaster::Grouped, 8>;
+
+using Fp8A8TokenFastSchedule =
+    Fp8MmaSchedule<64, 128, 128, 2, 4, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
                    Fp8MmaRaster::TokenFast>;
 
 // Small token counts are weight-bandwidth bound. A 16-token tile removes the idle token half of

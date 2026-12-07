@@ -1,5 +1,5 @@
 // Modified for qwengine from cinference:src/ops/linear/fp8/fp8_a8_plan.h @ 383e5db. See NOTICE.
-// qwengine: raw-pointer workspace carving instead of arenas; the fused RMSNorm producer is dropped.
+// qwengine: raw-pointer workspace carving with per-block-64 E4M3 activation quantization.
 
 #pragma once
 
@@ -11,20 +11,22 @@
 
 namespace qwengine::kernels::detail {
 
+inline constexpr std::int32_t kFp8A8ScaleBlock = 64;
+
 struct Fp8A8Workspace {
     std::uint8_t* codes = nullptr;  // E4M3 [T][K]
-    float* scales       = nullptr;  // per-token FP32 scale [T]
+    float* scales       = nullptr;  // per-block-64 FP32 scale [K/64][T]
 };
 
-// Bytes for T tokens of width K: codes (256-aligned) then scales.
+// Bytes for T tokens of width K (K % 64 == 0): codes (256-aligned) then scales.
 std::size_t fp8_a8_workspace_bytes(std::int32_t tokens, std::int32_t input_rows);
 
 // Carves the workspace from `base` (256-byte aligned), checking `bytes`.
 Fp8A8Workspace fp8_a8_workspace(void* base, std::size_t bytes, std::int32_t tokens,
                                 std::int32_t input_rows);
 
-// Per-token E4M3 quantization of x BF16 [T][K]: scale = max|x| / 448, codes = e4m3(x / scale)
-// (RNE, saturating). K in {384, 640, 2560, 6144, 10240}.
+// Per-block-64 E4M3 quantization of x BF16 [T][K]: for each 64-element K block,
+// scale = max|x| / 448, codes = e4m3(x / scale) (RNE, saturating). Any K % 64 == 0.
 void launch_fp8_a8_quantize(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t input_rows,
                             Fp8A8Workspace workspace, cudaStream_t stream);
 
