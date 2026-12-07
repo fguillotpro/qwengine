@@ -400,6 +400,12 @@ void Engine::Impl::run(std::promise<void>* ready) {
         try {
             process(*request);
         } catch (...) {
+            // A handled request failure must not leave the worker thread's CUDA error
+            // register dirty: the next request's bare CUDA_CHECK(cudaGetLastError())
+            // sites (~85 engine-wide; cuda_check aborts uncatchably) would kill the
+            // engine on the stale error. Drain it here, where every request failure
+            // converges on the worker thread.
+            (void)cudaGetLastError();
             request->fail(std::current_exception());
         }
         publish_stats();

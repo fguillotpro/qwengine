@@ -2,6 +2,7 @@
 
 #include "model/runtime.h"
 
+#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -62,6 +63,9 @@ bool SessionStore::take(model::ModelRuntime& rt) {
                 try {
                     buffer = std::make_unique<PinnedHostBuffer>(rt.snapshot_bytes());
                 } catch (const std::exception& error) {
+                    // The failed cudaMallocHost left the thread's error register dirty;
+                    // this path swallows the failure, so drain it here.
+                    (void)cudaGetLastError();
                     spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
                     return false;
                 }
