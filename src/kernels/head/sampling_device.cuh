@@ -111,6 +111,46 @@ __host__ __device__ __forceinline__ float sampling_uniform(unsigned long long se
     return static_cast<float>(bits) * (1.0f / 16777216.0f);
 }
 
+// qwengine-fast: drafter proposal for one slot over N candidate scores (single thread).
+// probs = softmax(scores / (temperature * scale)), then (cut < 1) only the shortest
+// highest-probability set reaching `cut` mass is kept (ties: lower index) and renormalised; the
+// others are 0. Returns the candidate index drawn with uniform u; never a zeroed candidate.
+template <int N>
+__device__ inline int draft_shaped_sample(const float* scores, float temperature, float scale,
+                                          float cut, float u, float* probs) {
+    float max_s = scores[0];
+    for (int c = 1; c < N; ++c) max_s = fmaxf(max_s, scores[c]);
+    const float inv_t = 1.0f / (temperature * scale);
+    float z           = 0.0f;
+    for (int c = 0; c < N; ++c) {
+        probs[c] = expf((scores[c] - max_s) * inv_t);
+        z += probs[c];
+    }
+    for (int c = 0; c < N; ++c) probs[c] /= z;
+    if (cut < 1.0f) {
+        bool keep[N] = {};
+        float mass   = 0.0f;
+        for (int k = 0; k < N && mass < cut; ++k) {
+            int best = -1;
+            for (int c = 0; c < N; ++c) {
+                if (!keep[c] && (best < 0 || probs[c] > probs[best])) best = c;
+            }
+            keep[best] = true;
+            mass += probs[best];
+        }
+        for (int c = 0; c < N; ++c) probs[c] = keep[c] ? probs[c] / mass : 0.0f;
+    }
+    int picked = -1;
+    float cdf  = 0.0f;
+    for (int c = 0; c < N; ++c) {
+        if (!(probs[c] > 0.0f)) continue;
+        picked = c;
+        cdf += probs[c];
+        if (u < cdf) break;
+    }
+    return picked < 0 ? 0 : picked;
+}
+
 __device__ __forceinline__ unsigned long long sampling_sort_key(float v, int idx) {
     return score_id_order_key(v, idx);
 }
