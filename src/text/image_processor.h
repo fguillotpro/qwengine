@@ -2,7 +2,7 @@
 
 // Qwen4-VL image decoding and preprocessing (matching HuggingFace Qwen2VLImageProcessor).
 // Decodes base64 data URIs (PNG/JPEG/BMP/GIF/TGA via stb_image, WebP via optional libwebp.so.7),
-// applies smart_resize(factor=32, 65536..16777216), PIL-compatible bicubic resampling,
+// applies smart_resize(factor=32, 65536..1721344), PIL-compatible bicubic resampling,
 // [-1, 1] normalization, and spatial-merge BF16 patch packing.
 
 #include <cstdint>
@@ -26,7 +26,7 @@ struct ProcessedImage {
 
 struct ImageProcessOptions {
     int32_t min_pixels = 65536;
-    int32_t max_pixels = 16777216;
+    int32_t max_pixels = 1721344;
     int32_t patch_size = 16;
     int32_t merge_size = 2;
     int32_t temporal_patch_size = 2;
@@ -41,7 +41,7 @@ struct ResizedDims {
 
 [[nodiscard]] ResizedDims smart_resize(int32_t height, int32_t width, int32_t factor = 32,
                                        int32_t min_pixels = 65536,
-                                       int32_t max_pixels = 16777216);
+                                       int32_t max_pixels = 1721344);
 
 // Decodes an image data URI ("data:image/...;base64,...") into Qwen4-VL patches.
 // Throws std::invalid_argument on malformed URIs, unsupported formats, or invalid dimensions.
