@@ -2,9 +2,9 @@
   "name": "Qwen4-35B-A3B NVFP4 Abliterated - qwengine",
   "model": {
     "repo_id": "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
-    "revision": "8e30b0d5e81c7b9db0998ec020f922279ed16553",
-    "version": "v2",
-    "release_notes": "v2 oblique + nullspace-healed abliteration: 3.55x lower KL divergence vs base (0.0082 vs 0.0289), 38% fewer refusals (6.2% vs 10.0%), 100% Math/Code/MCQ",
+    "revision": "e0eb70d36f6607602cb8c8c709c8edb9ef282dc3",
+    "version": "v3",
+    "release_notes": "v3 Ultra-Low Refusal oblique abliteration: 0.9% actual refusals (3/340, 2.1% incl. caps — down from 6.2% v2 / 10.0% v1 / 83.8% base), 0.0131 report KLD (2.21x lower than v1), 41/60 LiveCodeBench v6, 53/60 AIME 24+25, 44/44 Math/Code/MCQ, 7/7 OpenAI tool-calling suite",
     "directory": "Qwen4-35B-A3B-NVFP4-Abliterated",
     "files": {
       "config.json": {
@@ -25,11 +25,11 @@
       },
       "model-00002-of-00003.safetensors": {
         "size": 10007327728,
-        "sha256": "c2df44b8d6d6f692de7bf31865e8840e97da7b78d210c94576c05601aaa38880"
+        "sha256": "51ffffd2b3d4ac12aa29160e7a3370b6f51086084d254dff642117e4d8e557f4"
       },
       "model-00003-of-00003.safetensors": {
         "size": 4773412320,
-        "sha256": "2214e8c4de77e54d8729fb3a13dd52ad79fff8b46bebe09f46ad92bbe0975daf"
+        "sha256": "a1b6113debe226282970274bd393ef8d7a8143966eedf3ac2ba0b9e8d31d9298"
       },
       "model-fp8-mtp-ple.safetensors": {
         "size": 21286170818,

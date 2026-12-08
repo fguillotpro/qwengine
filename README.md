@@ -89,7 +89,7 @@ ctest --preset dev --output-on-failure
 ## Download Checkpoint
 
 ```bash
-# Abliterated NVFP4 v2 checkpoint (built on Integral Inference's original NVFP4 quant; 0.0082 held-out KL divergence vs base — 3.55x lower than v1)
+# Abliterated NVFP4 v3 Ultra-Low Refusal checkpoint (built on Integral Inference's original NVFP4 quant; 0.9% actual refusals, 0.0131 held-out KL divergence vs base — 2.21x lower than v1, 41/60 LiveCodeBench v6, 53/60 AIME 24+25)
 hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --local-dir /path/to/qwen4-nvfp4
 ```
 
