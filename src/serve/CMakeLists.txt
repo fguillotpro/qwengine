@@ -25,6 +25,8 @@ if(TARGET qwengine_engine)
     generation_service.cpp
     http_server.cpp
     openai_chat_http.cpp
+    anthropic_messages.cpp
+    anthropic_messages_http.cpp
   )
   qwengine_internal_includes(qwengine_serve)
   target_link_libraries(qwengine_serve PUBLIC qwengine_serve_protocol qwengine_engine)

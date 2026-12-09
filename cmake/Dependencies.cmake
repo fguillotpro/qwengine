@@ -2,6 +2,20 @@
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 
+# Windows (MSVC) port: conforming preprocessor (required by CCCL), real __cplusplus, UTF-8
+# sources, big objects for the kernel TUs; the same switches reach cl.exe through nvcc.
+if(MSVC)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:preprocessor>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:__cplusplus>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/EHsc>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/permissive->
+    "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler=/Zc:preprocessor,/Zc:__cplusplus,/utf-8,/EHsc,/bigobj>")
+endif()
+
 # Repository-pinned header dependencies. No configure-time downloads.
 add_library(qwengine::json INTERFACE IMPORTED GLOBAL)
 target_include_directories(qwengine::json INTERFACE ${PROJECT_SOURCE_DIR}/third_party)

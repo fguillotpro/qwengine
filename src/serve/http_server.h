@@ -58,6 +58,8 @@ private:
 
     void register_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_anthropic_messages(const httplib::Request& req, httplib::Response& res);
+    void handle_anthropic_count_tokens(const httplib::Request& req, httplib::Response& res);
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
     void run_stats_reporter();

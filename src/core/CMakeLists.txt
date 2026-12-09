@@ -5,6 +5,7 @@ add_library(qwengine_core STATIC
   dtype.cpp
   host_memory.cpp
   safetensors.cpp
+  sysio.cpp
   tensor.cpp
 )
 qwengine_cuda_target(qwengine_core)

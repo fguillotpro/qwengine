@@ -112,7 +112,7 @@ void HttpServer::register_routes() {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
              {"Access-Control-Expose-Headers", "x-request-id"},
-             {"Access-Control-Allow-Headers", "Authorization, Content-Type"},
+             {"Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"},
              {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}});
         // CORS preflight carries no credentials; answer it without auth.
         server_.Options(R"(.*)",
@@ -124,7 +124,10 @@ void HttpServer::register_routes() {
         if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
-        if (!matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key)) {
+        // Anthropic-style clients send the key as x-api-key instead of a Bearer token.
+        const bool key_ok = matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key) ||
+                            (req.has_header("x-api-key") && req.get_header_value("x-api-key") == options_.api_key);
+        if (!key_ok) {
             ApiError error;
             error.status  = 401;
             error.type    = "invalid_request_error";
@@ -170,6 +173,13 @@ void HttpServer::register_routes() {
     server_.Post("/v1/chat/completions",
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_chat_completions(req, res);
+                 });
+    server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_anthropic_messages(req, res);
+    });
+    server_.Post("/v1/messages/count_tokens",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_anthropic_count_tokens(req, res);
                  });
 }
 

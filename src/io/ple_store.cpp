@@ -1,4 +1,4 @@
-#include "io/ple_store.h"
+﻿#include "io/ple_store.h"
 
 #include <spdlog/spdlog.h>
 
@@ -11,33 +11,20 @@
 #include <string>
 #include <unordered_map>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "core/sysio.h"
 
 namespace qwengine::io {
 namespace {
 
-std::uint64_t query_mem_available_bytes() {
-    std::ifstream in("/proc/meminfo");
-    std::string key;
-    std::uint64_t kb = 0;
-    std::string unit;
-    while (in >> key >> kb >> unit) {
-        if (key == "MemAvailable:") return kb * 1024ULL;
-    }
-    return 0;
-}
+std::uint64_t query_mem_available_bytes() { return sys::mem_available_bytes(); }
 
 void pread_exact(int fd, void* dst, std::size_t bytes, std::uint64_t offset,
                  const std::string& label) {
     auto* out        = static_cast<std::uint8_t*>(dst);
     std::size_t done = 0;
     while (done < bytes) {
-        const ssize_t n = ::pread(fd, out + done, bytes - done,
-                                  static_cast<off_t>(offset + done));
+        const std::int64_t n = sys::pread(fd, out + done, bytes - done, offset + done);
         if (n < 0) {
-            if (errno == EINTR) continue;
             throw std::runtime_error("PleStore: pread failed on " + label + ": " +
                                      std::strerror(errno));
         }
@@ -138,12 +125,13 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
             auto it                     = file_map.find(ref.file);
             if (it == file_map.end()) {
                 const std::size_t len = static_cast<std::size_t>(ref.file->file_size());
-                void* addr = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, ref.file->fd(), 0);
-                if (addr == MAP_FAILED) {
+                void* addr = sys::map_read(ref.file->fd(), len);
+                if (addr == nullptr) {
                     throw std::runtime_error("PleStore: mmap failed for " +
-                                             ref.file->path().string());
+                                             ref.file->path().string() + ": " +
+                                             sys::last_error_string());
                 }
-                ::madvise(addr, len, MADV_RANDOM);
+                sys::advise_random(addr, len);
                 mappings_.push_back(MappedFile{ref.file->path(), addr, len});
                 it = file_map.emplace(ref.file, static_cast<const std::uint8_t*>(addr)).first;
             }
@@ -151,7 +139,7 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
         }
     } catch (...) {
         for (const auto& m : mappings_) {
-            if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
+            if (m.addr) sys::unmap(m.addr, m.length);
         }
         mappings_.clear();
         throw;
@@ -178,7 +166,7 @@ void PleStore::read_shard(int s, void* dst) const {
         throw std::out_of_range("PleStore::read_shard: invalid shard index");
     }
     const ShardLocation& loc = shard_locs_[std::size_t(s)];
-    const int fd             = ::open(loc.path.c_str(), O_RDONLY);
+    const int fd             = sys::open_read(loc.path);
     if (fd < 0) {
         throw std::runtime_error("PleStore::read_shard: cannot open " + loc.path.string() + ": " +
                                  std::strerror(errno));
@@ -186,16 +174,16 @@ void PleStore::read_shard(int s, void* dst) const {
     try {
         pread_exact(fd, dst, static_cast<std::size_t>(loc.bytes), loc.offset, loc.path.string());
     } catch (...) {
-        ::close(fd);
+        sys::close_fd(fd);
         throw;
     }
-    ::close(fd);
+    sys::close_fd(fd);
 }
 
 void PleStore::release_host_mappings() {
     stop_prewarm();
     for (const auto& m : mappings_) {
-        if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
+        if (m.addr) sys::unmap(m.addr, m.length);
     }
     mappings_.clear();
     std::fill(shard_base_.begin(), shard_base_.end(), nullptr);
@@ -228,20 +216,17 @@ void PleStore::start_background_prewarm() {
         std::vector<std::uint8_t> buf(kBufBytes);
         for (const auto& [path, len] : targets) {
             if (prewarm_stop_.load(std::memory_order_relaxed)) return;
-            const int fd = ::open(path.c_str(), O_RDONLY);
+            const int fd = sys::open_read(path);
             if (fd < 0) continue;
-            ::posix_fadvise(fd, 0, static_cast<off_t>(len), POSIX_FADV_SEQUENTIAL);
+            sys::advise_sequential(fd, len);
             std::size_t off = 0;
             while (off < len && !prewarm_stop_.load(std::memory_order_relaxed)) {
                 const std::size_t want = std::min(kBufBytes, len - off);
-                const ssize_t n        = ::pread(fd, buf.data(), want, static_cast<off_t>(off));
-                if (n <= 0) {
-                    if (n < 0 && errno == EINTR) continue;
-                    break;
-                }
+                const std::int64_t n   = sys::pread(fd, buf.data(), want, off);
+                if (n <= 0) break;
                 off += static_cast<std::size_t>(n);
             }
-            ::close(fd);
+            sys::close_fd(fd);
         }
     });
 }
@@ -311,14 +296,14 @@ void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std
     const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
     for (std::size_t i = begin; i < pre_end; ++i) {
         const std::uint8_t* p = row_ptr(i);
-        __builtin_prefetch(p, 0, 0);
-        __builtin_prefetch(p + 64, 0, 0);
+        QW_PREFETCH(p);
+        QW_PREFETCH(p + 64);
     }
     for (std::size_t i = begin; i < end; ++i) {
         if (i + kPrefetchAhead < end) {
             const std::uint8_t* p = row_ptr(i + kPrefetchAhead);
-            __builtin_prefetch(p, 0, 0);
-            __builtin_prefetch(p + 64, 0, 0);
+            QW_PREFETCH(p);
+            QW_PREFETCH(p + 64);
         }
         std::memcpy(staging + i * kNgramRowBytes, row_ptr(i), kNgramRowBytes);
     }
@@ -348,8 +333,8 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
             const std::uint8_t* src =
                 shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
             stack_ptrs[i] = src;
-            __builtin_prefetch(src, 0, 0);
-            __builtin_prefetch(src + 64, 0, 0);
+            QW_PREFETCH(src);
+            QW_PREFETCH(src + 64);
         }
         for (std::size_t i = 0; i < n; ++i) {
             std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
