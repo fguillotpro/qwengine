@@ -59,6 +59,7 @@ struct ForwardContext {
     Workspace* ws                        = nullptr;
     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
     float ple_weight_scale               = 1.0f;
+    bool ple_int4                        = false;
     kernels::PleDeviceTable ple_device_table{};      // non-null data -> GPU-resident PLE gather+dequant
     bool dense_bf16                      = false;
     kernels::Fp8LinearPath fp8_path      = kernels::Fp8LinearPath::Auto;

@@ -386,12 +386,73 @@ void test_gr_norm_down_equivalence() {
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
 }
 
+void test_ple_int4_dequant() {
+    constexpr int T = 7;
+    constexpr int kTotalElems = T * dims::kHidden;
+    constexpr float kWeightScale = 0.00512695f;
+    std::mt19937 rng(20261208);
+    std::normal_distribution<float> dist(0.0f, 1.5f);
+
+    std::vector<uint8_t> h_fp8(kTotalElems);
+    std::vector<float> h_fp8_ref(kTotalElems);
+    for (int i = 0; i < kTotalElems; ++i) {
+        __nv_fp8_e4m3 f8(dist(rng));
+        h_fp8[i] = f8.__x;
+        h_fp8_ref[i] = static_cast<float>(f8) * kWeightScale;
+    }
+
+    std::vector<uint8_t> h_int4(T * io::kNgramHeads * io::kNgramInt4RowBytes);
+    for (int r = 0; r < T * io::kNgramHeads; ++r) {
+        io::quantize_ple_row_fp8_to_int4(h_fp8.data() + r * io::kNgramRowBytes,
+                                         h_int4.data() + r * io::kNgramInt4RowBytes);
+    }
+
+    DeviceBuffer d_in(h_int4.size());
+    DeviceBuffer d_out(kTotalElems * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_in.p, h_int4.data(), h_int4.size(), cudaMemcpyHostToDevice));
+    ple_dequant_int4(static_cast<const uint8_t*>(d_in.p), T, kWeightScale,
+                     static_cast<__nv_bfloat16*>(d_out.p), nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_out(kTotalElems);
+    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+
+    // Verify exact match against CPU INT4 dequant AND high cosine vs FP8 source.
+    double max_cpu_diff = 0.0, err2 = 0.0, ref2 = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int head = 0; head < io::kNgramHeads; ++head) {
+            const uint8_t* hrow = h_int4.data() + (t * io::kNgramHeads + head) * io::kNgramInt4RowBytes;
+            for (int g = 0; g < 8; ++g) {
+                __nv_fp8_e4m3 f8;
+                f8.__x = hrow[64 + g];
+                const float sc = static_cast<float>(f8) * kWeightScale * (1.0f / 7.5f);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t byte = hrow[g * 8 + (j >> 1)];
+                    const int u = (j & 1) ? ((byte >> 4) & 0xF) : (byte & 0xF);
+                    const float want = __bfloat162float(__float2bfloat16_rn((float(u) - 7.5f) * sc));
+                    const int idx = t * dims::kHidden + head * dims::kPleHeadDim + g * 16 + j;
+                    const float got = __bfloat162float(h_out[idx]);
+                    max_cpu_diff = std::max(max_cpu_diff, double(std::fabs(got - want)));
+                    const double d = double(got) - double(h_fp8_ref[idx]);
+                    err2 += d * d;
+                    ref2 += double(h_fp8_ref[idx]) * double(h_fp8_ref[idx]);
+                }
+            }
+        }
+    }
+    const double rel_rmse = std::sqrt(err2 / ref2);
+    std::cout << "  ple_dequant_int4: max_cpu_diff=" << max_cpu_diff << " rel_rmse_vs_fp8=" << rel_rmse << "\n";
+    require(max_cpu_diff == 0.0, "ple_dequant_int4 GPU vs CPU mismatch");
+    require(rel_rmse < 0.09, "ple_dequant_int4 rel_rmse too high");
+}
+
 }  // namespace
 
 int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
     test_ple_dequant();
+    test_ple_int4_dequant();
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();

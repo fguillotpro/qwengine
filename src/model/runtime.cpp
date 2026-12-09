@@ -203,7 +203,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          double(ple_total_bytes) / double(1ULL << 30), ple_secs);
         } else {
             const std::size_t ple_bytes =
-                std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
+                std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_ = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm();
         }
@@ -225,6 +225,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();
     ctx.ple_weight_scale = ple_store_->weight_scale();
+    ctx.ple_int4         = !ple_in_vram() && ple_store_->is_int4();
     ctx.ple_device_table = ple_device_table_;
     ctx.dense_bf16       = options_.dense_bf16;
     ctx.fp8_path         = options_.fp8_path;
@@ -482,8 +483,9 @@ std::string ModelRuntime::summary() const {
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
-      << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
-      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << "PLE " << (ple_in_vram() ? "vram " : (ple_store_->is_int4() ? "int4 " : "mmap "))
+      << double(ple_in_vram() ? ple_store_->table_bytes() : ple_store_->host_bytes()) / kGiB
+      << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"

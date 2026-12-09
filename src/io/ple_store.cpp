@@ -3,8 +3,12 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -17,6 +21,38 @@
 
 namespace qwengine::io {
 namespace {
+
+struct Fp8E4M3Luts {
+    std::array<float, 256> fval{};
+    std::array<float, 128> inv_step{};
+
+    Fp8E4M3Luts() {
+        for (int b = 0; b < 256; ++b) {
+            const int sign = (b >> 7) & 1;
+            const int exp  = (b >> 3) & 0xF;
+            const int man  = b & 0x7;
+            float v        = 0.0f;
+            if (exp == 15 && man == 7) {
+                v = 0.0f;  // OCP E4M3 NaN -> 0
+            } else if (exp == 0) {
+                v = std::ldexp(static_cast<float>(man), -9);
+            } else {
+                v = std::ldexp(static_cast<float>(8 + man), exp - 10);
+            }
+            fval[static_cast<std::size_t>(b)] = sign ? -v : v;
+        }
+        inv_step[0] = 0.0f;
+        for (int a = 1; a < 127; ++a) {
+            inv_step[static_cast<std::size_t>(a)] = 7.5f / fval[static_cast<std::size_t>(a)];
+        }
+        inv_step[127] = 0.0f;
+    }
+};
+
+const Fp8E4M3Luts& fp8_luts() {
+    static const Fp8E4M3Luts kLuts;
+    return kLuts;
+}
 
 std::uint64_t query_mem_available_bytes() {
     std::ifstream in("/proc/meminfo");
@@ -49,6 +85,33 @@ void pread_exact(int fd, void* dst, std::size_t bytes, std::uint64_t offset,
 }
 
 }  // namespace
+
+void quantize_ple_row_fp8_to_int4(const std::uint8_t* src_fp8, std::uint8_t* dst_int4) noexcept {
+    const auto& luts     = fp8_luts();
+    std::uint8_t* scales = dst_int4 + 64;
+    for (int g = 0; g < 8; ++g) {
+        const std::uint8_t* s = src_fp8 + g * 16;
+        std::uint8_t amax_u7  = 0;
+        for (int j = 0; j < 16; ++j) {
+            const std::uint8_t u = s[j] & 0x7Fu;
+            if (u != 0x7Fu && u > amax_u7) amax_u7 = u;
+        }
+        scales[g]       = amax_u7;
+        const float inv = luts.inv_step[amax_u7];
+        std::uint8_t* d = dst_int4 + g * 8;
+        if (amax_u7 == 0) {
+            std::memset(d, 0x88, 8);
+            continue;
+        }
+        for (int j = 0; j < 8; ++j) {
+            int q0 = static_cast<int>(std::floor(luts.fval[s[2 * j + 0]] * inv));
+            int q1 = static_cast<int>(std::floor(luts.fval[s[2 * j + 1]] * inv));
+            q0     = q0 < -8 ? -8 : (q0 > 7 ? 7 : q0);
+            q1     = q1 < -8 ? -8 : (q1 > 7 ? 7 : q1);
+            d[j]   = static_cast<std::uint8_t>((q0 + 8) | ((q1 + 8) << 4));
+        }
+    }
+}
 
 NgramHistory NgramHistory::advanced(const std::int32_t* tokens, int n, std::int32_t eos) const {
     if (n <= 0) return *this;
@@ -115,7 +178,12 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
         }
     }
 
-    // mmap every unique safetensors shard that holds ngram_embedding.shard_0..127.
+    const char* int4_env = std::getenv("QWENGINE_PLE_INT4");
+    int4_                = (int4_env != nullptr && std::atoi(int4_env) != 0);
+    row_bytes_           = int4_ ? kNgramInt4RowBytes : kNgramRowBytes;
+
+    // Record every shard location; mmap unique safetensors files unless opt-in INT4 resident mode
+    // is enabled (QWENGINE_PLE_INT4=1 packs all 128 shards into 10.73 GiB anonymous RAM).
     std::unordered_map<const SafetensorsFile*, const std::uint8_t*> file_map;
     shard_base_.resize(kNgramShards, nullptr);
     shard_locs_.resize(kNgramShards);
@@ -135,29 +203,28 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos) {
                 throw std::runtime_error("PleStore: unequal shard row count in " + name);
             }
             shard_locs_[std::size_t(s)] = ShardLocation{ref.file->path(), ref->offset, ref->bytes};
-            auto it                     = file_map.find(ref.file);
-            if (it == file_map.end()) {
-                const std::size_t len = static_cast<std::size_t>(ref.file->file_size());
-                void* addr = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, ref.file->fd(), 0);
-                if (addr == MAP_FAILED) {
-                    throw std::runtime_error("PleStore: mmap failed for " +
-                                             ref.file->path().string());
+            if (!int4_) {
+                auto it = file_map.find(ref.file);
+                if (it == file_map.end()) {
+                    const std::size_t len = static_cast<std::size_t>(ref.file->file_size());
+                    void* addr = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, ref.file->fd(), 0);
+                    if (addr == MAP_FAILED) {
+                        throw std::runtime_error("PleStore: mmap failed for " +
+                                                 ref.file->path().string());
+                    }
+                    ::madvise(addr, len, MADV_RANDOM);
+                    mappings_.push_back(MappedFile{ref.file->path(), addr, len});
+                    it = file_map.emplace(ref.file, static_cast<const std::uint8_t*>(addr)).first;
                 }
-                ::madvise(addr, len, MADV_RANDOM);
-                mappings_.push_back(MappedFile{ref.file->path(), addr, len});
-                it = file_map.emplace(ref.file, static_cast<const std::uint8_t*>(addr)).first;
+                shard_base_[std::size_t(s)] = it->second + ref->offset;
             }
-            shard_base_[std::size_t(s)] = it->second + ref->offset;
         }
+        params_.total_rows = params_.shard_rows * kNgramShards;
+        if (int4_) load_resident_int4();
     } catch (...) {
-        for (const auto& m : mappings_) {
-            if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
-        }
-        mappings_.clear();
+        release_host_mappings();
         throw;
     }
-
-    params_.total_rows = params_.shard_rows * kNgramShards;
     for (int h = 0; h < kNgramHeads; ++h) {
         if (params_.head_sizes[h] <= 0 || params_.head_offsets[h] < 0 ||
             static_cast<std::uint64_t>(params_.head_offsets[h] + params_.head_sizes[h]) >
@@ -192,12 +259,91 @@ void PleStore::read_shard(int s, void* dst) const {
     ::close(fd);
 }
 
+void PleStore::load_resident_int4() {
+    const auto t0                       = std::chrono::steady_clock::now();
+    const std::uint64_t dst_shard_bytes = params_.shard_rows * kNgramInt4RowBytes;
+    const std::size_t total             = static_cast<std::size_t>(dst_shard_bytes * kNgramShards);
+    void* buf = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
+        throw std::runtime_error("PleStore: cannot allocate resident INT4 PLE table");
+    }
+    ::madvise(buf, total, MADV_HUGEPAGE);
+    resident_buf_   = buf;
+    resident_bytes_ = total;
+    auto* base      = static_cast<std::uint8_t*>(buf);
+    for (int s = 0; s < kNgramShards; ++s) {
+        shard_base_[std::size_t(s)] = base + static_cast<std::size_t>(s) * dst_shard_bytes;
+    }
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t n_threads = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 16U);
+    std::atomic<int> next_shard{0};
+    std::mutex err_mu;
+    std::exception_ptr err;
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (std::size_t t = 0; t < n_threads; ++t) {
+        threads.emplace_back([&] {
+            constexpr std::size_t kChunkRows = 32768;  // 4 MiB FP8 source per read
+            std::vector<std::uint8_t> chunk(kChunkRows * kNgramRowBytes);
+            try {
+                for (;;) {
+                    const int s = next_shard.fetch_add(1, std::memory_order_relaxed);
+                    if (s >= kNgramShards) return;
+                    const ShardLocation& loc = shard_locs_[std::size_t(s)];
+                    const int fd             = ::open(loc.path.c_str(), O_RDONLY);
+                    if (fd < 0) {
+                        throw std::runtime_error("PleStore: cannot open " + loc.path.string() +
+                                                 ": " + std::strerror(errno));
+                    }
+                    try {
+                        auto* dst = base + static_cast<std::size_t>(s) * dst_shard_bytes;
+                        for (std::uint64_t r = 0; r < params_.shard_rows; r += kChunkRows) {
+                            const std::size_t cnt = static_cast<std::size_t>(
+                                std::min<std::uint64_t>(kChunkRows, params_.shard_rows - r));
+                            pread_exact(fd, chunk.data(), cnt * kNgramRowBytes,
+                                        loc.offset + r * kNgramRowBytes, loc.path.string());
+                            for (std::size_t i = 0; i < cnt; ++i) {
+                                quantize_ple_row_fp8_to_int4(
+                                    chunk.data() + i * kNgramRowBytes,
+                                    dst + (r + i) * kNgramInt4RowBytes);
+                            }
+                        }
+                        ::posix_fadvise(fd, static_cast<off_t>(loc.offset),
+                                        static_cast<off_t>(loc.bytes), POSIX_FADV_DONTNEED);
+                    } catch (...) {
+                        ::close(fd);
+                        throw;
+                    }
+                    ::close(fd);
+                }
+            } catch (...) {
+                std::lock_guard lock(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    if (err) std::rethrow_exception(err);
+
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("loaded resident INT4 PLE table ({:.2f} GiB in {:.2f} s, {:.1f} GiB/s FP8 read)",
+                 double(total) / double(1ULL << 30), secs,
+                 (double(table_bytes()) / double(1ULL << 30)) / std::max(secs, 1e-6));
+}
+
 void PleStore::release_host_mappings() {
     stop_prewarm();
     for (const auto& m : mappings_) {
         if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
     }
     mappings_.clear();
+    if (resident_buf_ && resident_buf_ != MAP_FAILED) {
+        ::munmap(resident_buf_, resident_bytes_);
+    }
+    resident_buf_   = nullptr;
+    resident_bytes_ = 0;
     std::fill(shard_base_.begin(), shard_base_.end(), nullptr);
 }
 
@@ -302,11 +448,12 @@ void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std
                             std::size_t end) const noexcept {
     constexpr std::size_t kPrefetchAhead = 8;
     const std::uint64_t sr               = params_.shard_rows;
+    const std::size_t rb                 = row_bytes_;
     const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* {
         const std::uint64_t row   = ids[i];
         const std::uint64_t shard = row / sr;
         const std::uint64_t local = row - shard * sr;
-        return shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+        return shard_base_[static_cast<std::size_t>(shard)] + local * rb;
     };
     const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
     for (std::size_t i = begin; i < pre_end; ++i) {
@@ -320,7 +467,7 @@ void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std
             __builtin_prefetch(p, 0, 0);
             __builtin_prefetch(p + 64, 0, 0);
         }
-        std::memcpy(staging + i * kNgramRowBytes, row_ptr(i), kNgramRowBytes);
+        std::memcpy(staging + i * rb, row_ptr(i), rb);
     }
 }
 
@@ -340,19 +487,20 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
     }
     ngram_row_ids(params_, tokens, T, history, ids);
     const std::uint64_t sr = params_.shard_rows;
+    const std::size_t rb = row_bytes_;
     if (T <= kStackMaxT) {
         for (std::size_t i = 0; i < n; ++i) {
             const std::uint64_t row   = ids[i];
             const std::uint64_t shard = row / sr;
             const std::uint64_t local = row - shard * sr;
             const std::uint8_t* src =
-                shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
+                shard_base_[static_cast<std::size_t>(shard)] + local * rb;
             stack_ptrs[i] = src;
             __builtin_prefetch(src, 0, 0);
             __builtin_prefetch(src + 64, 0, 0);
         }
         for (std::size_t i = 0; i < n; ++i) {
-            std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
+            std::memcpy(staging + i * rb, stack_ptrs[i], rb);
         }
     } else if (T >= kParallelMinT) {
         ensure_gather_pool();
