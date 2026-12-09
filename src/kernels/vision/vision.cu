@@ -77,86 +77,185 @@ __global__ __launch_bounds__(256) void vision_pos_embed_add_kernel(
     const __nv_bfloat16* e11 = pos_embed + static_cast<int64_t>(h1 * kVisGridSide + w1) * kVisHidden;
     __nv_bfloat16* row_x     = x + static_cast<int64_t>(p) * kVisHidden;
 
-    for (int d = static_cast<int>(threadIdx.x); d < kVisHidden; d += static_cast<int>(blockDim.x)) {
-        const float pe = w00 * __bfloat162float(e00[d]) + w01 * __bfloat162float(e01[d]) +
-                         w10 * __bfloat162float(e10[d]) + w11 * __bfloat162float(e11[d]);
-        const float pe_bf16 = __bfloat162float(__float2bfloat16_rn(pe));
-        const float px      = __bfloat162float(__float2bfloat16_rn(
-            __bfloat162float(row_x[d]) + __bfloat162float(patch_bias[d])));
-        row_x[d]            = __float2bfloat16_rn(px + pe_bf16);
+    // 1152 = 144 x 8 BF16 (uint4 vectorized loads/stores).
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < kVisHidden / 8) {
+        const uint4 v00 = reinterpret_cast<const uint4*>(e00)[tid];
+        const uint4 v01 = reinterpret_cast<const uint4*>(e01)[tid];
+        const uint4 v10 = reinterpret_cast<const uint4*>(e10)[tid];
+        const uint4 v11 = reinterpret_cast<const uint4*>(e11)[tid];
+        const uint4 vx  = reinterpret_cast<const uint4*>(row_x)[tid];
+        const uint4 vb  = patch_bias ? reinterpret_cast<const uint4*>(patch_bias)[tid] : uint4{};
+        const auto* b00 = reinterpret_cast<const __nv_bfloat16*>(&v00);
+        const auto* b01 = reinterpret_cast<const __nv_bfloat16*>(&v01);
+        const auto* b10 = reinterpret_cast<const __nv_bfloat16*>(&v10);
+        const auto* b11 = reinterpret_cast<const __nv_bfloat16*>(&v11);
+        const auto* bx  = reinterpret_cast<const __nv_bfloat16*>(&vx);
+        const auto* bb  = reinterpret_cast<const __nv_bfloat16*>(&vb);
+        uint4 vout;
+        auto* bout = reinterpret_cast<__nv_bfloat16*>(&vout);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float pe = w00 * __bfloat162float(b00[i]) + w01 * __bfloat162float(b01[i]) +
+                             w10 * __bfloat162float(b10[i]) + w11 * __bfloat162float(b11[i]);
+            const float pe_bf16 = __bfloat162float(__float2bfloat16_rn(pe));
+            const float px = patch_bias
+                                 ? __bfloat162float(__float2bfloat16_rn(
+                                       __bfloat162float(bx[i]) + __bfloat162float(bb[i])))
+                                 : __bfloat162float(bx[i]);
+            bout[i] = __float2bfloat16_rn(px + pe_bf16);
+        }
+        reinterpret_cast<uint4*>(row_x)[tid] = vout;
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. LayerNorm(1152, eps=1e-6) with FP32 mean/var reduction.
+// 2. Vectorized LayerNorm(1152, eps=1e-6) + Fused Residual-Add + LayerNorm (160 threads = 5 warps,
+//    lanes 0..143 each own 8 contiguous BF16 = 1 uint4 -> 144 * 8 = 1152).
 // ---------------------------------------------------------------------------------------------
-__global__ __launch_bounds__(256) void vision_layernorm_kernel(
+constexpr int kLnVecs    = kVisHidden / 8;  // 144
+constexpr int kLnThreads = 160;             // 5 warps (>= 144)
+
+__device__ __forceinline__ float block_sum_5warps(float v, float* smem) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    v              = warp_sum(v);
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < 5 ? smem[lane] : 0.0f;
+        s       = warp_sum(s);
+        if (lane == 0) smem[0] = s;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__global__ __launch_bounds__(kLnThreads) void vision_layernorm_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
     const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ out, int32_t rows) {
     const int32_t r = static_cast<int32_t>(blockIdx.x);
     if (r >= rows) return;
-
-    const __nv_bfloat16* src = x + static_cast<int64_t>(r) * kVisHidden;
-    __nv_bfloat16* dst       = out + static_cast<int64_t>(r) * kVisHidden;
-
     const int tid = static_cast<int>(threadIdx.x);
-    // 1152 / 256 = 4.5 -> at most 5 elements per thread.
-    float vals[5];
-    int count = 0;
-    float sum = 0.0f;
-#pragma unroll
-    for (int d = tid; d < kVisHidden; d += 256) {
-        const float v = __bfloat162float(src[d]);
-        vals[count++] = v;
-        sum += v;
-    }
-
     __shared__ float smem[8];
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    sum            = warp_sum(sum);
-    if (lane == 0) smem[warp] = sum;
-    __syncthreads();
-    if (warp == 0) {
-        float s = lane < 8 ? smem[lane] : 0.0f;
-        s       = warp_sum(s);
-        if (lane == 0) smem[0] = s / static_cast<float>(kVisHidden);
+
+    float vals[8];
+    float sum = 0.0f;
+    if (tid < kLnVecs) {
+        const uint4 xv = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(r) * kVisHidden)[tid];
+        const auto* xb = reinterpret_cast<const __nv_bfloat16*>(&xv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            vals[i] = __bfloat162float(xb[i]);
+            sum += vals[i];
+        }
     }
-    __syncthreads();
-    const float mean = smem[0];
+    const float mean = block_sum_5warps(sum, smem) * (1.0f / static_cast<float>(kVisHidden));
 
     float var = 0.0f;
-    for (int i = 0; i < count; ++i) {
-        const float diff = vals[i] - mean;
-        var += diff * diff;
-    }
-    var = warp_sum(var);
-    if (lane == 0) smem[warp] = var;
-    __syncthreads();
-    if (warp == 0) {
-        float s = lane < 8 ? smem[lane] : 0.0f;
-        s       = warp_sum(s);
-        if (lane == 0) smem[0] = rsqrtf(s / static_cast<float>(kVisHidden) + dims::kVisionLayerNormEps);
-    }
-    __syncthreads();
-    const float inv_std = smem[0];
-
-    int idx = 0;
+    if (tid < kLnVecs) {
 #pragma unroll
-    for (int d = tid; d < kVisHidden; d += 256) {
-        const float y = (vals[idx++] - mean) * inv_std * __bfloat162float(weight[d]) +
-                        __bfloat162float(bias[d]);
-        dst[d] = __float2bfloat16_rn(y);
+        for (int i = 0; i < 8; ++i) {
+            const float diff = vals[i] - mean;
+            var += diff * diff;
+        }
+    }
+    const float inv_std =
+        rsqrtf(block_sum_5warps(var, smem) * (1.0f / static_cast<float>(kVisHidden)) +
+               dims::kVisionLayerNormEps);
+
+    if (tid < kLnVecs) {
+        const uint4 wv = reinterpret_cast<const uint4*>(weight)[tid];
+        const uint4 bv = reinterpret_cast<const uint4*>(bias)[tid];
+        const auto* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        const auto* bb = reinterpret_cast<const __nv_bfloat16*>(&bv);
+        uint4 ov;
+        auto* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ob[i] = __float2bfloat16_rn((vals[i] - mean) * inv_std * __bfloat162float(wb[i]) +
+                                        __bfloat162float(bb[i]));
+        }
+        reinterpret_cast<uint4*>(out + static_cast<int64_t>(r) * kVisHidden)[tid] = ov;
+    }
+}
+
+__global__ __launch_bounds__(kLnThreads) void vision_residual_add_layernorm_kernel(
+    __nv_bfloat16* __restrict__ residual, const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ delta_bias, const __nv_bfloat16* __restrict__ norm_w,
+    const __nv_bfloat16* __restrict__ norm_b, __nv_bfloat16* __restrict__ norm_out, int32_t rows) {
+    const int32_t r = static_cast<int32_t>(blockIdx.x);
+    if (r >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float smem[8];
+
+    float vals[8];
+    float sum = 0.0f;
+    if (tid < kLnVecs) {
+        auto* rptr     = reinterpret_cast<uint4*>(residual + static_cast<int64_t>(r) * kVisHidden);
+        const uint4 rv = rptr[tid];
+        const uint4 dv =
+            reinterpret_cast<const uint4*>(delta + static_cast<int64_t>(r) * kVisHidden)[tid];
+        const uint4 dbv =
+            delta_bias ? reinterpret_cast<const uint4*>(delta_bias)[tid] : uint4{};
+        const auto* rb  = reinterpret_cast<const __nv_bfloat16*>(&rv);
+        const auto* db  = reinterpret_cast<const __nv_bfloat16*>(&dv);
+        const auto* dbb = reinterpret_cast<const __nv_bfloat16*>(&dbv);
+        uint4 rnew;
+        auto* rnb = reinterpret_cast<__nv_bfloat16*>(&rnew);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float xb = delta_bias
+                                 ? __bfloat162float(__float2bfloat16_rn(
+                                       __bfloat162float(db[i]) + __bfloat162float(dbb[i])))
+                                 : __bfloat162float(db[i]);
+            const __nv_bfloat16 sb = __float2bfloat16_rn(__bfloat162float(rb[i]) + xb);
+            rnb[i]                 = sb;
+            vals[i]                = __bfloat162float(sb);
+            sum += vals[i];
+        }
+        rptr[tid] = rnew;
+    }
+    const float mean = block_sum_5warps(sum, smem) * (1.0f / static_cast<float>(kVisHidden));
+
+    float var = 0.0f;
+    if (tid < kLnVecs) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float diff = vals[i] - mean;
+            var += diff * diff;
+        }
+    }
+    const float inv_std =
+        rsqrtf(block_sum_5warps(var, smem) * (1.0f / static_cast<float>(kVisHidden)) +
+               dims::kVisionLayerNormEps);
+
+    if (tid < kLnVecs) {
+        const uint4 wv = reinterpret_cast<const uint4*>(norm_w)[tid];
+        const uint4 bv = reinterpret_cast<const uint4*>(norm_b)[tid];
+        const auto* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        const auto* bb = reinterpret_cast<const __nv_bfloat16*>(&bv);
+        uint4 ov;
+        auto* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ob[i] = __float2bfloat16_rn((vals[i] - mean) * inv_std * __bfloat162float(wb[i]) +
+                                        __bfloat162float(bb[i]));
+        }
+        reinterpret_cast<uint4*>(norm_out + static_cast<int64_t>(r) * kVisHidden)[tid] = ov;
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// 3. Fused QKV bias + split [N, 3, 16, 72] -> Q/K/V [16, N, 72] + 2D axial NeoX RoPE.
+// 3. Fused QKV optional bias + split [N, 3, 16, 72] -> Q/K/V [16, N, 72] + 2D axial NeoX RoPE.
 // ---------------------------------------------------------------------------------------------
-// Precomputed inv_freq[i] = 1.0f / powf(10000.0f, 2*i / 36.0f) for i = 0..17.
-__device__ __forceinline__ float vision_inv_freq(int i) {
-    return powf(dims::kVisionRopeTheta, -static_cast<float>(2 * i) / 36.0f);
-}
+// Precomputed inv_freq[i] = 10000^(-2*i / 36) for i = 0..17 (eliminates per-patch powf).
+__device__ __constant__ float kVisionInvFreq[18] = {
+    1.000000000f, 0.599484250f, 0.359381366f, 0.215443469f, 0.129154967f, 0.077426368f,
+    0.046415888f, 0.027825594f, 0.016681005f, 0.010000000f, 0.005994843f, 0.003593814f,
+    0.002154435f, 0.001291550f, 0.000774264f, 0.000464159f, 0.000278256f, 0.000166810f,
+};
 
 __global__ __launch_bounds__(256) void vision_qkv_rope_split_kernel(
     const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ qkv_bias,
@@ -181,7 +280,7 @@ __global__ __launch_bounds__(256) void vision_qkv_rope_split_kernel(
     if (tid < 36) {
         const float pos   = tid < 18 ? row_f : col_f;
         const int f_idx   = tid < 18 ? tid : tid - 18;
-        const float angle = pos * vision_inv_freq(f_idx);
+        const float angle = pos * kVisionInvFreq[f_idx];
         float s, c;
         sincosf(angle, &s, &c);
         s_sin[tid] = s;
@@ -201,32 +300,45 @@ __global__ __launch_bounds__(256) void vision_qkv_rope_split_kernel(
         const float cs = s_cos[d];
         const float sn = s_sin[d];
 
-        // Q (offset 0)
-        const float q0 = __bfloat162float(__float2bfloat16_rn(
-            __bfloat162float(row_in[c0]) + __bfloat162float(qkv_bias[c0])));
-        const float q1 = __bfloat162float(__float2bfloat16_rn(
-            __bfloat162float(row_in[c1]) + __bfloat162float(qkv_bias[c1])));
         const int64_t dst_base = (static_cast<int64_t>(h) * n + p) * kVisHeadDim;
-        q_out[dst_base + d]      = __float2bfloat16_rn(q0 * cs - q1 * sn);
-        q_out[dst_base + d + 36] = __float2bfloat16_rn(q1 * cs + q0 * sn);
-
-        // K (offset 1152)
         const int kc0 = kVisHidden + c0;
         const int kc1 = kVisHidden + c1;
-        const float k0 = __bfloat162float(__float2bfloat16_rn(
-            __bfloat162float(row_in[kc0]) + __bfloat162float(qkv_bias[kc0])));
-        const float k1 = __bfloat162float(__float2bfloat16_rn(
-            __bfloat162float(row_in[kc1]) + __bfloat162float(qkv_bias[kc1])));
-        k_out[dst_base + d]      = __float2bfloat16_rn(k0 * cs - k1 * sn);
-        k_out[dst_base + d + 36] = __float2bfloat16_rn(k1 * cs + k0 * sn);
-
-        // V (offset 2304)
         const int vc0 = 2 * kVisHidden + c0;
         const int vc1 = 2 * kVisHidden + c1;
-        v_out[dst_base + d]      = __float2bfloat16_rn(__bfloat162float(row_in[vc0]) +
-                                                       __bfloat162float(qkv_bias[vc0]));
-        v_out[dst_base + d + 36] = __float2bfloat16_rn(__bfloat162float(row_in[vc1]) +
-                                                       __bfloat162float(qkv_bias[vc1]));
+
+        if (qkv_bias != nullptr) {
+            const float q0 = __bfloat162float(__float2bfloat16_rn(
+                __bfloat162float(row_in[c0]) + __bfloat162float(qkv_bias[c0])));
+            const float q1 = __bfloat162float(__float2bfloat16_rn(
+                __bfloat162float(row_in[c1]) + __bfloat162float(qkv_bias[c1])));
+            q_out[dst_base + d]      = __float2bfloat16_rn(q0 * cs - q1 * sn);
+            q_out[dst_base + d + 36] = __float2bfloat16_rn(q1 * cs + q0 * sn);
+
+            const float k0 = __bfloat162float(__float2bfloat16_rn(
+                __bfloat162float(row_in[kc0]) + __bfloat162float(qkv_bias[kc0])));
+            const float k1 = __bfloat162float(__float2bfloat16_rn(
+                __bfloat162float(row_in[kc1]) + __bfloat162float(qkv_bias[kc1])));
+            k_out[dst_base + d]      = __float2bfloat16_rn(k0 * cs - k1 * sn);
+            k_out[dst_base + d + 36] = __float2bfloat16_rn(k1 * cs + k0 * sn);
+
+            v_out[dst_base + d]      = __float2bfloat16_rn(__bfloat162float(row_in[vc0]) +
+                                                           __bfloat162float(qkv_bias[vc0]));
+            v_out[dst_base + d + 36] = __float2bfloat16_rn(__bfloat162float(row_in[vc1]) +
+                                                           __bfloat162float(qkv_bias[vc1]));
+        } else {
+            const float q0 = __bfloat162float(row_in[c0]);
+            const float q1 = __bfloat162float(row_in[c1]);
+            q_out[dst_base + d]      = __float2bfloat16_rn(q0 * cs - q1 * sn);
+            q_out[dst_base + d + 36] = __float2bfloat16_rn(q1 * cs + q0 * sn);
+
+            const float k0 = __bfloat162float(row_in[kc0]);
+            const float k1 = __bfloat162float(row_in[kc1]);
+            k_out[dst_base + d]      = __float2bfloat16_rn(k0 * cs - k1 * sn);
+            k_out[dst_base + d + 36] = __float2bfloat16_rn(k1 * cs + k0 * sn);
+
+            v_out[dst_base + d]      = row_in[vc0];
+            v_out[dst_base + d + 36] = row_in[vc1];
+        }
     }
 }
 
@@ -303,32 +415,39 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
         o_acc[db][3] = 0.0f;
     }
 
-    const float scale = rsqrtf(static_cast<float>(kVisHeadDim));  // 1 / sqrt(72)
+    // Pre-multiply by log2(e) so online softmax uses single-cycle hardware exp2f (EX2).
+    constexpr float kLog2E = 1.4426950408889634074f;
+    const float scale      = rsqrtf(static_cast<float>(kVisHeadDim)) * kLog2E;
 
     for (int j = 0; j < N; j += kFaBc) {
-        // Cooperatively load K[j..j+63, 0..71] -> sK[64][80] and V[j..j+63, 0..71] -> sVt[72][72].
-        // 64 * 80 / 2 = 2560 bf162 pairs -> 128 threads x 20 iterations.
-        for (int idx = tid; idx < kFaBc * (kFaDPad / 2); idx += kFaWarps * 32) {
-            const int r   = idx / (kFaDPad / 2);
-            const int col = (idx % (kFaDPad / 2)) * 2;
+        // Vectorized uint4 (8 BF16) loads for K[64, 72] -> sK[64][80] (+ zero-pad cols 72..79).
+        constexpr int kKVVecsPerRow = kVisHeadDim / 8;  // 9
+        constexpr int kKPadVecs     = kFaDPad / 8;      // 10
+        for (int idx = tid; idx < kFaBc * kKPadVecs; idx += kFaWarps * 32) {
+            const int r   = idx / kKPadVecs;
+            const int v   = idx - r * kKPadVecs;
+            const int col = v * 8;
             const int kv  = j + r;
-            __nv_bfloat162 val = __floats2bfloat162_rn(0.0f, 0.0f);
-            if (kv < N && col < kVisHeadDim) {
-                memcpy(&val, K_h + static_cast<int64_t>(kv) * kVisHeadDim + col, sizeof(val));
+            uint4 val{};
+            if (kv < N && v < kKVVecsPerRow) {
+                val = *reinterpret_cast<const uint4*>(
+                    K_h + static_cast<int64_t>(kv) * kVisHeadDim + col);
             }
-            memcpy(&sK[r][col], &val, sizeof(val));
+            *reinterpret_cast<uint4*>(&sK[r][col]) = val;
         }
-        // Load V transposed into sVt[d][r]: 64 * 36 bf162 pairs = 2304 pairs -> 128 threads x 18 iters.
-        for (int idx = tid; idx < kFaBc * (kVisHeadDim / 2); idx += kFaWarps * 32) {
-            const int r   = idx / (kVisHeadDim / 2);
-            const int col = (idx % (kVisHeadDim / 2)) * 2;
+        // Vectorized uint4 (8 BF16) loads for V[64, 72] -> transposed sVt[72][72].
+        for (int idx = tid; idx < kFaBc * kKVVecsPerRow; idx += kFaWarps * 32) {
+            const int r   = idx / kKVVecsPerRow;
+            const int col = (idx - r * kKVVecsPerRow) * 8;
             const int kv  = j + r;
-            __nv_bfloat162 val = __floats2bfloat162_rn(0.0f, 0.0f);
+            uint4 val{};
             if (kv < N) {
-                memcpy(&val, V_h + static_cast<int64_t>(kv) * kVisHeadDim + col, sizeof(val));
+                val = *reinterpret_cast<const uint4*>(
+                    V_h + static_cast<int64_t>(kv) * kVisHeadDim + col);
             }
-            sVt[col][r]     = val.x;
-            sVt[col + 1][r] = val.y;
+            const auto* vb = reinterpret_cast<const __nv_bfloat16*>(&val);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) sVt[col + u][r] = vb[u];
         }
         __syncthreads();
 
@@ -378,8 +497,8 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
 
         const float new_m0 = fmaxf(m0, tile_m0);
         const float new_m1 = fmaxf(m1, tile_m1);
-        const float alpha0 = expf(m0 - new_m0);
-        const float alpha1 = expf(m1 - new_m1);
+        const float alpha0 = exp2f(m0 - new_m0);
+        const float alpha1 = exp2f(m1 - new_m1);
 
         // Rescale previous O accumulator.
 #pragma unroll
@@ -394,7 +513,7 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
         m0 = new_m0;
         m1 = new_m1;
 
-        // Compute P = exp(S - new_m), accumulate row sums, and pack into BF16 A-fragments.
+        // Compute P = exp2(S_log2 - new_m), accumulate row sums, and pack into BF16 A-fragments.
         float tile_l0 = 0.0f;
         float tile_l1 = 0.0f;
         unsigned p_frag[4][4];
@@ -402,14 +521,14 @@ __global__ __launch_bounds__(kFaWarps * 32) void vision_flash_attention_bf16_ker
         for (int ks = 0; ks < 4; ++ks) {
             const int n0 = 2 * ks;
             const int n1 = 2 * ks + 1;
-            const float p00 = expf(S[n0][0] - new_m0);
-            const float p01 = expf(S[n0][1] - new_m0);
-            const float p02 = expf(S[n0][2] - new_m1);
-            const float p03 = expf(S[n0][3] - new_m1);
-            const float p10 = expf(S[n1][0] - new_m0);
-            const float p11 = expf(S[n1][1] - new_m0);
-            const float p12 = expf(S[n1][2] - new_m1);
-            const float p13 = expf(S[n1][3] - new_m1);
+            const float p00 = exp2f(S[n0][0] - new_m0);
+            const float p01 = exp2f(S[n0][1] - new_m0);
+            const float p02 = exp2f(S[n0][2] - new_m1);
+            const float p03 = exp2f(S[n0][3] - new_m1);
+            const float p10 = exp2f(S[n1][0] - new_m0);
+            const float p11 = exp2f(S[n1][1] - new_m0);
+            const float p12 = exp2f(S[n1][2] - new_m1);
+            const float p13 = exp2f(S[n1][3] - new_m1);
             tile_l0 += (p00 + p01) + (p10 + p11);
             tile_l1 += (p02 + p03) + (p12 + p13);
             p_frag[ks][0] = pack_bf162_u32(p00, p01);
@@ -549,11 +668,20 @@ __global__ __launch_bounds__(kEmbedChunks) void vision_embed_scatter_kernel(
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
-// VisionCublas
+// VisionCublas (cached MatmulDesc + MatrixLayouts + heuristic Algo per (m, n, k, epilogue))
 // ---------------------------------------------------------------------------------------------
+struct VisionCublasPlan {
+    cublasLtMatmulDesc_t op  = nullptr;
+    cublasLtMatrixLayout_t a = nullptr;
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t d = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool fused = false;
+};
+
 struct VisionCublas::Impl {
     cublasLtHandle_t handle = nullptr;
-    std::map<std::tuple<int32_t, int32_t, int32_t>, cublasLtMatmulAlgo_t> algos;
+    std::map<std::tuple<int32_t, int32_t, int32_t, uint8_t>, VisionCublasPlan> plans;
 };
 
 VisionCublas::VisionCublas() : impl_(new Impl) {
@@ -566,68 +694,112 @@ VisionCublas::VisionCublas() : impl_(new Impl) {
 }
 
 VisionCublas::~VisionCublas() {
-    if (impl_ && impl_->handle) cublasLtDestroy(impl_->handle);
-    delete impl_;
+    if (impl_) {
+        for (auto& [k, p] : impl_->plans) {
+            if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+            if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+            if (p.d) cublasLtMatrixLayoutDestroy(p.d);
+            if (p.op) cublasLtMatmulDescDestroy(p.op);
+        }
+        if (impl_->handle) cublasLtDestroy(impl_->handle);
+        delete impl_;
+    }
 }
 
-void VisionCublas::gemm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+bool VisionCublas::gemm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
                              int32_t m, int32_t n, int32_t k, void* workspace,
-                             std::size_t workspace_bytes, cudaStream_t stream) {
-    if (m <= 0 || n <= 0 || k <= 0) return;
-    cublasLtMatmulDesc_t op = nullptr;
-    cublasLtMatrixLayout_t a = nullptr, b = nullptr, d = nullptr;
-    cublas_check(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc create");
-    const cublasOperation_t trans_a = CUBLAS_OP_T;
-    const cublasOperation_t trans_b = CUBLAS_OP_N;
-    try {
-        cublas_check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a,
-                                                    sizeof(trans_a)),
-                     "transa");
-        cublas_check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b,
-                                                    sizeof(trans_b)),
-                     "transb");
-        cublas_check(cublasLtMatrixLayoutCreate(&a, CUDA_R_16BF, k, n, k), "layout a");
-        cublas_check(cublasLtMatrixLayoutCreate(&b, CUDA_R_16BF, k, m, k), "layout b");
-        cublas_check(cublasLtMatrixLayoutCreate(&d, CUDA_R_16BF, n, m, n), "layout d");
+                             std::size_t workspace_bytes, cudaStream_t stream,
+                             const __nv_bfloat16* bias, VisionGemmEpilogue epilogue) {
+    if (m <= 0 || n <= 0 || k <= 0) return true;
+    const VisionGemmEpilogue req_ep =
+        (bias != nullptr) ? epilogue : VisionGemmEpilogue::None;
+    const auto key = std::make_tuple(m, n, k, static_cast<uint8_t>(req_ep));
+    auto it        = impl_->plans.find(key);
+    if (it == impl_->plans.end()) {
+        VisionCublasPlan plan{};
+        const cublasOperation_t trans_a = CUBLAS_OP_T;
+        const cublasOperation_t trans_b = CUBLAS_OP_N;
+        try {
+            cublas_check(cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_16BF, k, n, k), "layout a");
+            cublas_check(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_16BF, k, m, k), "layout b");
+            cublas_check(cublasLtMatrixLayoutCreate(&plan.d, CUDA_R_16BF, n, m, n), "layout d");
 
-        const auto key = std::make_tuple(m, n, k);
-        auto it        = impl_->algos.find(key);
-        if (it == impl_->algos.end()) {
-            cublasLtMatmulPreference_t pref = nullptr;
-            cublas_check(cublasLtMatmulPreferenceCreate(&pref), "pref create");
-            const std::uint64_t ws = workspace_bytes;
-            cublas_check(cublasLtMatmulPreferenceSetAttribute(
-                             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)),
-                         "pref ws");
-            cublasLtMatmulHeuristicResult_t res{};
-            int found = 0;
-            const cublasStatus_t st =
-                cublasLtMatmulAlgoGetHeuristic(impl_->handle, op, a, b, d, d, pref, 1, &res, &found);
-            cublasLtMatmulPreferenceDestroy(pref);
-            cublas_check(st, "heuristic");
-            if (found == 0) {
-                throw std::runtime_error("vision cuBLASLt: no algorithm for M=" +
-                                         std::to_string(m) + " N=" + std::to_string(n) +
-                                         " K=" + std::to_string(k));
+            auto try_build = [&](VisionGemmEpilogue ep) -> bool {
+                cublasLtMatmulDesc_t op = nullptr;
+                cublas_check(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+                             "desc create");
+                cublas_check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA,
+                                                            &trans_a, sizeof(trans_a)),
+                             "transa");
+                cublas_check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB,
+                                                            &trans_b, sizeof(trans_b)),
+                             "transb");
+                if (ep != VisionGemmEpilogue::None) {
+                    const cublasLtEpilogue_t lt_ep =
+                        (ep == VisionGemmEpilogue::GeluTanhBias) ? CUBLASLT_EPILOGUE_GELU_BIAS
+                                                                 : CUBLASLT_EPILOGUE_BIAS;
+                    const cudaDataType_t bias_dt = CUDA_R_16BF;
+                    cublas_check(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                                                &lt_ep, sizeof(lt_ep)),
+                                 "epilogue");
+                    cublas_check(cublasLtMatmulDescSetAttribute(
+                                     op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_dt,
+                                     sizeof(bias_dt)),
+                                 "bias dt");
+                    cublas_check(cublasLtMatmulDescSetAttribute(
+                                     op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)),
+                                 "bias ptr");
+                }
+                cublasLtMatmulPreference_t pref = nullptr;
+                cublas_check(cublasLtMatmulPreferenceCreate(&pref), "pref create");
+                const std::uint64_t ws = workspace_bytes;
+                cublas_check(cublasLtMatmulPreferenceSetAttribute(
+                                 pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)),
+                             "pref ws");
+                cublasLtMatmulHeuristicResult_t res{};
+                int found = 0;
+                const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                    impl_->handle, op, plan.a, plan.b, plan.d, plan.d, pref, 1, &res, &found);
+                cublasLtMatmulPreferenceDestroy(pref);
+                if (st == CUBLAS_STATUS_SUCCESS && found > 0) {
+                    plan.op    = op;
+                    plan.algo  = res.algo;
+                    plan.fused = (ep != VisionGemmEpilogue::None);
+                    return true;
+                }
+                cublasLtMatmulDescDestroy(op);
+                return false;
+            };
+
+            if (!try_build(req_ep)) {
+                if (req_ep == VisionGemmEpilogue::None || !try_build(VisionGemmEpilogue::None)) {
+                    throw std::runtime_error("vision cuBLASLt: no algorithm for M=" +
+                                             std::to_string(m) + " N=" + std::to_string(n) +
+                                             " K=" + std::to_string(k));
+                }
             }
-            it = impl_->algos.emplace(key, res.algo).first;
+            it = impl_->plans.emplace(key, plan).first;
+        } catch (...) {
+            if (plan.a) cublasLtMatrixLayoutDestroy(plan.a);
+            if (plan.b) cublasLtMatrixLayoutDestroy(plan.b);
+            if (plan.d) cublasLtMatrixLayoutDestroy(plan.d);
+            if (plan.op) cublasLtMatmulDescDestroy(plan.op);
+            throw;
         }
-        const float alpha = 1.0f;
-        const float beta  = 0.0f;
-        cublas_check(cublasLtMatmul(impl_->handle, op, &alpha, w, a, x, b, &beta, out, d, out, d,
-                                    &it->second, workspace, workspace_bytes, stream),
-                     "matmul");
-    } catch (...) {
-        if (a) cublasLtMatrixLayoutDestroy(a);
-        if (b) cublasLtMatrixLayoutDestroy(b);
-        if (d) cublasLtMatrixLayoutDestroy(d);
-        cublasLtMatmulDescDestroy(op);
-        throw;
     }
-    cublasLtMatrixLayoutDestroy(a);
-    cublasLtMatrixLayoutDestroy(b);
-    cublasLtMatrixLayoutDestroy(d);
-    cublasLtMatmulDescDestroy(op);
+    VisionCublasPlan& plan = it->second;
+    if (plan.fused) {
+        cublas_check(cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                                    &bias, sizeof(bias)),
+                     "bias ptr");
+    }
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    cublas_check(cublasLtMatmul(impl_->handle, plan.op, &alpha, w, plan.a, x, plan.b, &beta, out,
+                                plan.d, out, plan.d, &plan.algo, workspace, workspace_bytes,
+                                stream),
+                 "matmul");
+    return plan.fused || (req_ep == VisionGemmEpilogue::None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -638,7 +810,7 @@ void vision_pos_embed_add(__nv_bfloat16* x, const __nv_bfloat16* patch_bias,
                           cudaStream_t stream) {
     const int32_t n = grid_h * grid_w;
     if (n <= 0) return;
-    vision_pos_embed_add_kernel<<<dim3(static_cast<unsigned>(n)), dim3(256), 0, stream>>>(
+    vision_pos_embed_add_kernel<<<dim3(static_cast<unsigned>(n)), dim3(kLnThreads), 0, stream>>>(
         x, patch_bias, pos_embed, grid_h, grid_w);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -647,8 +819,19 @@ void vision_layernorm(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                       const __nv_bfloat16* bias, __nv_bfloat16* out, int32_t rows,
                       cudaStream_t stream) {
     if (rows <= 0) return;
-    vision_layernorm_kernel<<<dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream>>>(
+    vision_layernorm_kernel<<<dim3(static_cast<unsigned>(rows)), dim3(kLnThreads), 0, stream>>>(
         x, weight, bias, out, rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vision_residual_add_layernorm(__nv_bfloat16* residual, const __nv_bfloat16* delta,
+                                   const __nv_bfloat16* delta_bias, const __nv_bfloat16* norm_w,
+                                   const __nv_bfloat16* norm_b, __nv_bfloat16* norm_out,
+                                   int32_t rows, cudaStream_t stream) {
+    if (rows <= 0) return;
+    vision_residual_add_layernorm_kernel<<<dim3(static_cast<unsigned>(rows)), dim3(kLnThreads), 0,
+                                           stream>>>(residual, delta, delta_bias, norm_w, norm_b,
+                                                     norm_out, rows);
     CUDA_CHECK(cudaGetLastError());
 }
 

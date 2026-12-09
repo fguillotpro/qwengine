@@ -152,67 +152,106 @@ void VisionEncoder::ensure_scratch(int32_t max_patches) {
 }
 
 void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
-                                 __nv_bfloat16* out_dev, cudaStream_t stream) {
+                                 __nv_bfloat16* out_dev, cudaStream_t stream,
+                                 uint64_t content_hash) {
     if (grid_h <= 0 || grid_w <= 0 || (grid_h % dims::kVisionSpatialMerge) != 0 ||
         (grid_w % dims::kVisionSpatialMerge) != 0) {
         throw std::invalid_argument("vision: grid_h and grid_w must be positive multiples of 2");
     }
-    const int32_t n = grid_h * grid_w;
+    const int32_t n        = grid_h * grid_w;
+    const int32_t n_tokens = n / dims::kVisionMergeUnit;
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(n_tokens) * dims::kVisionOutHidden * sizeof(__nv_bfloat16);
+
+    if (content_hash != 0) {
+        const EmbedCacheKey key{content_hash, grid_h, grid_w};
+        auto it = embed_index_.find(key);
+        if (it != embed_index_.end()) {
+            embed_lru_.splice(embed_lru_.begin(), embed_lru_, it->second);
+            CUDA_CHECK(cudaMemcpyAsync(out_dev, it->second->buf.p, out_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+            return;
+        }
+    }
+
     ensure_scratch(n);
 
-    // 1. Upload BF16 patches [N, 1536] and run patch_embed + pos_embed.
+    // 1. Upload BF16 patches [N, 1536] and run patch_embed (+ fused bias) + pos_embed + block-0 norm1.
     const std::size_t patch_bytes =
         static_cast<std::size_t>(n) * dims::kVisionPatchDim * sizeof(__nv_bfloat16);
     CUDA_CHECK(cudaMemcpyAsync(ws_patches_, patches_bf16_host, patch_bytes, cudaMemcpyHostToDevice,
                                stream));
-    cublas_.gemm_bf16(ws_patches_, patch_proj_w_, ws_x_, n, dims::kVisionHidden,
-                      dims::kVisionPatchDim, cublas_ws_.p, cublas_ws_.bytes, stream);
-    kernels::vision_pos_embed_add(ws_x_, patch_proj_b_, pos_embed_w_, grid_h, grid_w, stream);
+    const bool patch_bias_fused =
+        cublas_.gemm_bf16(ws_patches_, patch_proj_w_, ws_x_, n, dims::kVisionHidden,
+                          dims::kVisionPatchDim, cublas_ws_.p, cublas_ws_.bytes, stream,
+                          patch_proj_b_, kernels::VisionGemmEpilogue::Bias);
+    kernels::vision_pos_embed_add(ws_x_, patch_bias_fused ? nullptr : patch_proj_b_, pos_embed_w_,
+                                  grid_h, grid_w, stream);
+    kernels::vision_layernorm(ws_x_, blocks_[0].norm1_w, blocks_[0].norm1_b, ws_norm_, n, stream);
 
-    // 2. 27 ViT transformer blocks.
+    // 2. 27 ViT transformer blocks with cuBLASLt fused bias/GELU + fused residual_add_layernorm.
     for (int32_t l = 0; l < dims::kVisionDepth; ++l) {
         const auto& b = blocks_[static_cast<std::size_t>(l)];
 
-        // Self-attention branch: x += proj(flash_attn(rope(qkv(norm1(x)))))
-        kernels::vision_layernorm(ws_x_, b.norm1_w, b.norm1_b, ws_norm_, n, stream);
-        cublas_.gemm_bf16(ws_norm_, b.qkv_w, ws_qkv_, n, dims::kVisionQkvRows, dims::kVisionHidden,
-                          cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_qkv_rope_split(ws_qkv_, b.qkv_b, ws_q_, ws_k_, ws_v_, grid_h, grid_w,
-                                       stream);
+        // Self-attention branch: ws_norm_ already holds norm1(ws_x_).
+        const bool qkv_bias_fused = cublas_.gemm_bf16(
+            ws_norm_, b.qkv_w, ws_qkv_, n, dims::kVisionQkvRows, dims::kVisionHidden,
+            cublas_ws_.p, cublas_ws_.bytes, stream, b.qkv_b, kernels::VisionGemmEpilogue::Bias);
+        kernels::vision_qkv_rope_split(ws_qkv_, qkv_bias_fused ? nullptr : b.qkv_b, ws_q_, ws_k_,
+                                       ws_v_, grid_h, grid_w, stream);
         kernels::vision_flash_attention_bf16(ws_q_, ws_k_, ws_v_, ws_norm_, n, stream);
-        cublas_.gemm_bf16(ws_norm_, b.proj_w, ws_tmp_, n, dims::kVisionHidden, dims::kVisionHidden,
-                          cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_bias_residual_add(ws_x_, ws_tmp_, b.proj_b, n, dims::kVisionHidden, stream);
+        const bool proj_bias_fused = cublas_.gemm_bf16(
+            ws_norm_, b.proj_w, ws_tmp_, n, dims::kVisionHidden, dims::kVisionHidden,
+            cublas_ws_.p, cublas_ws_.bytes, stream, b.proj_b, kernels::VisionGemmEpilogue::Bias);
+        // Fused residual add + norm2(x) -> eliminates 1 full memory pass & 1 launch per block.
+        kernels::vision_residual_add_layernorm(ws_x_, ws_tmp_, proj_bias_fused ? nullptr : b.proj_b,
+                                               b.norm2_w, b.norm2_b, ws_norm_, n, stream);
 
         // MLP branch: x += fc2(gelu_tanh(fc1(norm2(x))))
-        kernels::vision_layernorm(ws_x_, b.norm2_w, b.norm2_b, ws_norm_, n, stream);
-        cublas_.gemm_bf16(ws_norm_, b.fc1_w, ws_qkv_, n, dims::kVisionInter, dims::kVisionHidden,
-                          cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_bias_gelu(ws_qkv_, b.fc1_b, ws_qkv_, n, dims::kVisionInter,
-                                  /*tanh_approx=*/true, stream);
-        cublas_.gemm_bf16(ws_qkv_, b.fc2_w, ws_tmp_, n, dims::kVisionHidden, dims::kVisionInter,
-                          cublas_ws_.p, cublas_ws_.bytes, stream);
-        kernels::vision_bias_residual_add(ws_x_, ws_tmp_, b.fc2_b, n, dims::kVisionHidden, stream);
+        const bool fc1_fused = cublas_.gemm_bf16(
+            ws_norm_, b.fc1_w, ws_qkv_, n, dims::kVisionInter, dims::kVisionHidden, cublas_ws_.p,
+            cublas_ws_.bytes, stream, b.fc1_b, kernels::VisionGemmEpilogue::GeluTanhBias);
+        if (!fc1_fused) {
+            kernels::vision_bias_gelu(ws_qkv_, b.fc1_b, ws_qkv_, n, dims::kVisionInter,
+                                      /*tanh_approx=*/true, stream);
+        }
+        const bool fc2_bias_fused = cublas_.gemm_bf16(
+            ws_qkv_, b.fc2_w, ws_tmp_, n, dims::kVisionHidden, dims::kVisionInter, cublas_ws_.p,
+            cublas_ws_.bytes, stream, b.fc2_b, kernels::VisionGemmEpilogue::Bias);
+        // Fused residual add + next block's norm1 (or merger norm on the last block).
+        const bool last_block        = (l + 1 == dims::kVisionDepth);
+        const __nv_bfloat16* next_nw = last_block ? merger_norm_w_ : blocks_[std::size_t(l + 1)].norm1_w;
+        const __nv_bfloat16* next_nb = last_block ? merger_norm_b_ : blocks_[std::size_t(l + 1)].norm1_b;
+        kernels::vision_residual_add_layernorm(ws_x_, ws_tmp_, fc2_bias_fused ? nullptr : b.fc2_b,
+                                               next_nw, next_nb, ws_norm_, n, stream);
     }
 
-    // 3. Patch merger: norm(x [N, 1152]) -> reshape [N/4, 4608] -> fc1 -> exact GELU -> fc2 -> [N/4, 2048].
-    const int32_t n_tokens = n / dims::kVisionMergeUnit;
-    kernels::vision_layernorm(ws_x_, merger_norm_w_, merger_norm_b_, ws_norm_, n, stream);
+    // 3. Patch merger: ws_norm_ already holds merger_norm(ws_x_) [N/4, 4608] -> fc1 -> exact GELU -> fc2.
     cublas_.gemm_bf16(ws_norm_, merger_fc1_w_, ws_qkv_, n_tokens, dims::kVisionMergerDim,
                       dims::kVisionMergerDim, cublas_ws_.p, cublas_ws_.bytes, stream);
     kernels::vision_bias_gelu(ws_qkv_, merger_fc1_b_, ws_qkv_, n_tokens, dims::kVisionMergerDim,
                               /*tanh_approx=*/false, stream);
-    cublas_.gemm_bf16(ws_qkv_, merger_fc2_w_, out_dev, n_tokens, dims::kVisionOutHidden,
-                      dims::kVisionMergerDim, cublas_ws_.p, cublas_ws_.bytes, stream);
-    kernels::vision_bias_add(out_dev, merger_fc2_b_, out_dev, n_tokens, dims::kVisionOutHidden,
-                             stream);
+    const bool fc2_m_fused = cublas_.gemm_bf16(
+        ws_qkv_, merger_fc2_w_, out_dev, n_tokens, dims::kVisionOutHidden, dims::kVisionMergerDim,
+        cublas_ws_.p, cublas_ws_.bytes, stream, merger_fc2_b_, kernels::VisionGemmEpilogue::Bias);
+    if (!fc2_m_fused) {
+        kernels::vision_bias_add(out_dev, merger_fc2_b_, out_dev, n_tokens, dims::kVisionOutHidden,
+                                 stream);
+    }
 
-    // Avoid retaining large (> ~180 MiB) scratch allocations after 4K+ images on 32 GB GPUs.
-    if (scratch_cap_patches_ > 8192) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        scratch_buf_         = DeviceBuffer{};
-        scratch_cap_patches_ = 0;
-        ws_patches_ = ws_x_ = ws_norm_ = ws_qkv_ = ws_q_ = ws_k_ = ws_v_ = ws_tmp_ = nullptr;
+    if (content_hash != 0 && out_bytes <= kEmbedCacheMaxBytes) {
+        while ((!embed_lru_.empty() && embed_cache_bytes_ + out_bytes > kEmbedCacheMaxBytes) ||
+               embed_lru_.size() >= kEmbedCacheMaxEntries) {
+            embed_cache_bytes_ -= embed_lru_.back().buf.bytes;
+            embed_index_.erase(embed_lru_.back().key);
+            embed_lru_.pop_back();
+        }
+        const EmbedCacheKey key{content_hash, grid_h, grid_w};
+        DeviceBuffer cached(out_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(cached.p, out_dev, out_bytes, cudaMemcpyDeviceToDevice, stream));
+        embed_cache_bytes_ += out_bytes;
+        embed_lru_.push_front(EmbedCacheEntry{key, std::move(cached)});
+        embed_index_[key] = embed_lru_.begin();
     }
 }
 

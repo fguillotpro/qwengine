@@ -12,8 +12,15 @@
 
 namespace qwengine::kernels {
 
+enum class VisionGemmEpilogue : uint8_t {
+    None,
+    Bias,
+    GeluTanhBias,
+};
+
 // Lightweight cuBLASLt BF16 GEMM context for arbitrary ViT shapes:
-//   D[M][N] = X[M][K] @ W[N][K]^T  (all row-major BF16, FP32 accumulation).
+//   D[M][N] = epilogue(X[M][K] @ W[N][K]^T + bias)  (all row-major BF16, FP32 accumulation).
+// Caches MatmulDesc, MatrixLayouts, and heuristic Algo per (M, N, K, epilogue).
 class VisionCublas {
 public:
     VisionCublas();
@@ -21,9 +28,12 @@ public:
     VisionCublas(const VisionCublas&)            = delete;
     VisionCublas& operator=(const VisionCublas&) = delete;
 
-    void gemm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
+    // Returns true if the requested epilogue was fused inside cuBLASLt; returns false if it fell
+    // back to a plain GEMM (caller must apply bias/GELU separately).
+    bool gemm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
                    int32_t m, int32_t n, int32_t k, void* workspace, std::size_t workspace_bytes,
-                   cudaStream_t stream);
+                   cudaStream_t stream, const __nv_bfloat16* bias = nullptr,
+                   VisionGemmEpilogue epilogue = VisionGemmEpilogue::None);
 
 private:
     struct Impl;
@@ -43,8 +53,15 @@ void vision_layernorm(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                       const __nv_bfloat16* bias, __nv_bfloat16* out, int32_t rows,
                       cudaStream_t stream);
 
-// Adds qkv_bias[3456], splits qkv[N, 3, 16, 72] into head-major Q/K/V[16, N, 72],
-// and applies exact 2D axial NeoX RoPE (theta=10000, spatial_dim=36) to Q and K.
+// Fused residual add + LayerNorm (eps=1e-6) over [rows, 1152] BF16 -> updates residual in-place
+// and writes normalized output to `norm_out`. Optional `bias` (pass nullptr when already fused).
+void vision_residual_add_layernorm(__nv_bfloat16* residual, const __nv_bfloat16* delta,
+                                   const __nv_bfloat16* delta_bias, const __nv_bfloat16* norm_w,
+                                   const __nv_bfloat16* norm_b, __nv_bfloat16* norm_out,
+                                   int32_t rows, cudaStream_t stream);
+
+// Adds optional qkv_bias[3456] (nullptr if fused), splits qkv[N, 3, 16, 72] into head-major
+// Q/K/V[16, N, 72], and applies exact 2D axial NeoX RoPE (theta=10000, spatial_dim=36) to Q and K.
 void vision_qkv_rope_split(const __nv_bfloat16* qkv, const __nv_bfloat16* qkv_bias,
                            __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
                            int32_t grid_h, int32_t grid_w, cudaStream_t stream);

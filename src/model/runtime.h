@@ -57,6 +57,7 @@ struct VisionImageInput {
     const uint16_t* patches = nullptr;  // host BF16 [grid_h * grid_w * 1536]
     int32_t token_offset    = 0;        // prompt token offset of first <|image_pad|>
     int32_t token_count     = 0;        // (grid_h/2) * (grid_w/2)
+    uint64_t content_hash   = 0;        // FNV-1a hash of source image bytes (0 = uncached)
 };
 
 struct VisionPrefillInput {

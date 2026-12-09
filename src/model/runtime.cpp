@@ -314,7 +314,8 @@ EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput>
     for (const auto& img : images) {
         if (img.token_offset + img.token_count <= min_token_pos) continue;
         vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w,
-                                      dev_base + cursor * dims::kVisionOutHidden, stream_);
+                                      dev_base + cursor * dims::kVisionOutHidden, stream_,
+                                      img.content_hash);
         for (int32_t k = 0; k < img.token_count; ++k) {
             out.token_positions.push_back(img.token_offset + k);
         }

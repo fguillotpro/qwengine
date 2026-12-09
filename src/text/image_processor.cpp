@@ -13,8 +13,12 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <list>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace qwengine::text {
@@ -209,6 +213,30 @@ void build_bicubic_table(int32_t in_size, int32_t out_size, std::vector<Resample
     }
 }
 
+template <typename Fn>
+void parallel_for_rows(int32_t n_rows, int64_t work_units, Fn&& fn) {
+    if (n_rows <= 0) return;
+    const unsigned hw = std::thread::hardware_concurrency();
+    int32_t nthreads  = (work_units >= 65536 && n_rows >= 32)
+                            ? static_cast<int32_t>(std::min<unsigned>(8u, std::max<unsigned>(1u, hw)))
+                            : 1;
+    nthreads          = std::min(nthreads, n_rows);
+    if (nthreads <= 1) {
+        fn(0, n_rows);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(nthreads - 1));
+    const int32_t chunk = (n_rows + nthreads - 1) / nthreads;
+    for (int32_t t = 1; t < nthreads; ++t) {
+        const int32_t lo = t * chunk;
+        const int32_t hi = std::min(n_rows, lo + chunk);
+        if (lo < hi) pool.emplace_back([&, lo, hi] { fn(lo, hi); });
+    }
+    fn(0, std::min(n_rows, chunk));
+    for (auto& th : pool) th.join();
+}
+
 std::vector<uint8_t> resize_rgb_bicubic(const uint8_t* src, int32_t in_w, int32_t in_h,
                                         int32_t out_w, int32_t out_h) {
     if (in_w == out_w && in_h == out_h) {
@@ -221,45 +249,54 @@ std::vector<uint8_t> resize_rgb_bicubic(const uint8_t* src, int32_t in_w, int32_
     build_bicubic_table(in_w, out_w, h_taps, h_weights);
     build_bicubic_table(in_h, out_h, v_taps, v_weights);
 
-    // Horizontal pass: [in_h, in_w, 3] -> [in_h, out_w, 3] (FP32)
+    // Horizontal pass: [in_h, in_w, 3] -> [in_h, out_w, 3] (FP32), row-parallel.
     std::vector<float> tmp(static_cast<std::size_t>(in_h) * static_cast<std::size_t>(out_w) * 3U);
-    for (int32_t y = 0; y < in_h; ++y) {
-        const uint8_t* row_in = src + static_cast<std::size_t>(y) * static_cast<std::size_t>(in_w) * 3U;
-        float* row_out = tmp.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(out_w) * 3U;
-        for (int32_t x = 0; x < out_w; ++x) {
-            const ResampleTap& tap = h_taps[static_cast<std::size_t>(x)];
-            const float* w         = h_weights.data() + tap.weight_offset;
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            const uint8_t* p = row_in + static_cast<std::size_t>(tap.start) * 3U;
-            for (int32_t k = 0; k < tap.count; ++k) {
-                const float wk = w[k];
-                r += wk * static_cast<float>(p[0]);
-                g += wk * static_cast<float>(p[1]);
-                b += wk * static_cast<float>(p[2]);
-                p += 3;
+    parallel_for_rows(in_h, static_cast<int64_t>(in_h) * out_w, [&](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            const uint8_t* row_in =
+                src + static_cast<std::size_t>(y) * static_cast<std::size_t>(in_w) * 3U;
+            float* row_out =
+                tmp.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(out_w) * 3U;
+            for (int32_t x = 0; x < out_w; ++x) {
+                const ResampleTap& tap = h_taps[static_cast<std::size_t>(x)];
+                const float* w         = h_weights.data() + tap.weight_offset;
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                const uint8_t* p = row_in + static_cast<std::size_t>(tap.start) * 3U;
+                for (int32_t k = 0; k < tap.count; ++k) {
+                    const float wk = w[k];
+                    r += wk * static_cast<float>(p[0]);
+                    g += wk * static_cast<float>(p[1]);
+                    b += wk * static_cast<float>(p[2]);
+                    p += 3;
+                }
+                row_out[static_cast<std::size_t>(x) * 3U + 0U] = r;
+                row_out[static_cast<std::size_t>(x) * 3U + 1U] = g;
+                row_out[static_cast<std::size_t>(x) * 3U + 2U] = b;
             }
-            row_out[static_cast<std::size_t>(x) * 3U + 0U] = r;
-            row_out[static_cast<std::size_t>(x) * 3U + 1U] = g;
-            row_out[static_cast<std::size_t>(x) * 3U + 2U] = b;
         }
-    }
+    });
 
-    // Vertical pass: [in_h, out_w, 3] -> [out_h, out_w, 3] (uint8)
+    // Vertical pass: [in_h, out_w, 3] -> [out_h, out_w, 3] (uint8), row-parallel.
     std::vector<uint8_t> dst(static_cast<std::size_t>(out_h) * static_cast<std::size_t>(out_w) * 3U);
     const std::size_t row_stride = static_cast<std::size_t>(out_w) * 3U;
-    for (int32_t y = 0; y < out_h; ++y) {
-        const ResampleTap& tap = v_taps[static_cast<std::size_t>(y)];
-        const float* w         = v_weights.data() + tap.weight_offset;
-        uint8_t* row_out       = dst.data() + static_cast<std::size_t>(y) * row_stride;
-        for (std::size_t c = 0; c < row_stride; ++c) {
-            float acc = 0.0f;
+    parallel_for_rows(out_h, static_cast<int64_t>(out_h) * out_w, [&](int32_t y0, int32_t y1) {
+        std::vector<float> acc(row_stride);
+        for (int32_t y = y0; y < y1; ++y) {
+            const ResampleTap& tap = v_taps[static_cast<std::size_t>(y)];
+            const float* w         = v_weights.data() + tap.weight_offset;
+            std::fill(acc.begin(), acc.end(), 0.0f);
             for (int32_t k = 0; k < tap.count; ++k) {
-                acc += w[k] * tmp[static_cast<std::size_t>(tap.start + k) * row_stride + c];
+                const float wk     = w[k];
+                const float* srow  = tmp.data() + static_cast<std::size_t>(tap.start + k) * row_stride;
+                for (std::size_t c = 0; c < row_stride; ++c) acc[c] += wk * srow[c];
             }
-            const int v = static_cast<int>(std::lround(std::clamp(acc, 0.0f, 255.0f)));
-            row_out[c]  = static_cast<uint8_t>(std::clamp(v, 0, 255));
+            uint8_t* row_out = dst.data() + static_cast<std::size_t>(y) * row_stride;
+            for (std::size_t c = 0; c < row_stride; ++c) {
+                const int v = static_cast<int>(std::lround(std::clamp(acc[c], 0.0f, 255.0f)));
+                row_out[c]  = static_cast<uint8_t>(std::clamp(v, 0, 255));
+            }
         }
-    }
+    });
     return dst;
 }
 
@@ -312,6 +349,45 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     if (!data || size == 0 || size > options.max_encoded_bytes) {
         throw std::invalid_argument("image payload is empty or exceeds size limit");
     }
+    const uint64_t content_hash = hash_bytes_fnv1a(data, size);
+
+    // Bounded host LRU cache of patchified images keyed by (FNV-1a hash, size, resize options)
+    // so multi-turn conversations that resend the same base64 images skip PNG decode + resize.
+    struct CacheKey {
+        uint64_t hash      = 0;
+        std::size_t size   = 0;
+        int32_t min_pixels = 0;
+        int32_t max_pixels = 0;
+        bool operator==(const CacheKey& o) const noexcept {
+            return hash == o.hash && size == o.size && min_pixels == o.min_pixels &&
+                   max_pixels == o.max_pixels;
+        }
+    };
+    struct CacheKeyHash {
+        std::size_t operator()(const CacheKey& k) const noexcept {
+            return static_cast<std::size_t>(k.hash ^ (uint64_t(k.size) * 0x9e3779b97f4a7c15ULL) ^
+                                            (uint64_t(k.max_pixels) << 16));
+        }
+    };
+    struct CacheEntry {
+        CacheKey key;
+        ProcessedImage img;
+    };
+    static std::mutex cache_mu;
+    static std::list<CacheEntry> cache_lru;
+    static std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> cache_map;
+    static constexpr std::size_t kMaxCachedImages = 16;
+
+    const CacheKey ckey{content_hash, size, options.min_pixels, options.max_pixels};
+    {
+        std::lock_guard lock(cache_mu);
+        auto it = cache_map.find(ckey);
+        if (it != cache_map.end()) {
+            cache_lru.splice(cache_lru.begin(), cache_lru, it->second);
+            return it->second->img;
+        }
+    }
+
     const DecodedRgb decoded = decode_image_rgb(data, size);
     const int32_t factor     = options.patch_size * options.merge_size;
     const ResizedDims dims   = smart_resize(decoded.height, decoded.width, factor,
@@ -332,7 +408,7 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     out.grid_t       = 1;
     out.grid_h       = grid_h;
     out.grid_w       = grid_w;
-    out.content_hash = hash_bytes_fnv1a(data, size);
+    out.content_hash = content_hash;
     out.patches_bf16.resize(static_cast<std::size_t>(grid_h) * static_cast<std::size_t>(grid_w) *
                             static_cast<std::size_t>(patch_dim));
 
@@ -343,33 +419,55 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
         lut[static_cast<std::size_t>(i)] = float_to_bf16_rn(norm);
     }
 
-    // Exact Qwen2VLImageProcessor.patchify order:
+    // Exact Qwen2VLImageProcessor.patchify order (row-parallel across merged_h):
     //   [grid_h/m, grid_w/m, m, m, C=3, T=2, patch_h=16, patch_w=16]
-    uint16_t* dst = out.patches_bf16.data();
-    const std::size_t stride_x = 3U;
-    const std::size_t stride_y = static_cast<std::size_t>(dims.width) * 3U;
-    for (int32_t mh = 0; mh < merged_h; ++mh) {
-        for (int32_t mw = 0; mw < merged_w; ++mw) {
-            for (int32_t sh = 0; sh < m; ++sh) {
-                for (int32_t sw = 0; sw < m; ++sw) {
-                    const int32_t py0 = (mh * m + sh) * p;
-                    const int32_t px0 = (mw * m + sw) * p;
-                    for (int32_t c = 0; c < 3; ++c) {
-                        for (int32_t t = 0; t < tp; ++t) {
-                            for (int32_t dy = 0; dy < p; ++dy) {
-                                const uint8_t* row =
-                                    resized.data() +
-                                    static_cast<std::size_t>(py0 + dy) * stride_y +
-                                    static_cast<std::size_t>(px0) * stride_x +
-                                    static_cast<std::size_t>(c);
-                                for (int32_t dx = 0; dx < p; ++dx) {
-                                    *dst++ = lut[row[static_cast<std::size_t>(dx) * 3U]];
-                                }
-                            }
-                        }
-                    }
-                }
+    const std::size_t stride_x         = 3U;
+    const std::size_t stride_y         = static_cast<std::size_t>(dims.width) * 3U;
+    const std::size_t merged_row_elems = static_cast<std::size_t>(merged_w) *
+                                         static_cast<std::size_t>(m * m) *
+                                         static_cast<std::size_t>(patch_dim);
+    parallel_for_rows(merged_h, static_cast<int64_t>(grid_h) * grid_w * 256,
+                      [&](int32_t mh0, int32_t mh1) {
+                          for (int32_t mh = mh0; mh < mh1; ++mh) {
+                              uint16_t* dst = out.patches_bf16.data() +
+                                              static_cast<std::size_t>(mh) * merged_row_elems;
+                              for (int32_t mw = 0; mw < merged_w; ++mw) {
+                                  for (int32_t sh = 0; sh < m; ++sh) {
+                                      for (int32_t sw = 0; sw < m; ++sw) {
+                                          const int32_t py0 = (mh * m + sh) * p;
+                                          const int32_t px0 = (mw * m + sw) * p;
+                                          for (int32_t c = 0; c < 3; ++c) {
+                                              for (int32_t t = 0; t < tp; ++t) {
+                                                  for (int32_t dy = 0; dy < p; ++dy) {
+                                                      const uint8_t* row =
+                                                          resized.data() +
+                                                          static_cast<std::size_t>(py0 + dy) *
+                                                              stride_y +
+                                                          static_cast<std::size_t>(px0) * stride_x +
+                                                          static_cast<std::size_t>(c);
+                                                      for (int32_t dx = 0; dx < p; ++dx) {
+                                                          *dst++ =
+                                                              lut[row[static_cast<std::size_t>(dx) *
+                                                                      3U]];
+                                                      }
+                                                  }
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      });
+    {
+        std::lock_guard lock(cache_mu);
+        auto it = cache_map.find(ckey);
+        if (it == cache_map.end()) {
+            while (cache_lru.size() >= kMaxCachedImages) {
+                cache_map.erase(cache_lru.back().key);
+                cache_lru.pop_back();
             }
+            cache_lru.push_front(CacheEntry{ckey, out});
+            cache_map[ckey] = cache_lru.begin();
         }
     }
     return out;

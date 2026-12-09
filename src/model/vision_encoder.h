@@ -16,7 +16,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
+#include <tuple>
+#include <unordered_map>
 
 namespace qwengine::model {
 
@@ -44,9 +47,10 @@ public:
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
     // Encodes one image's host BF16 patches [grid_h * grid_w, 1536] into device BF16
-    // embeddings [(grid_h/2) * (grid_w/2), 2048] at `out_dev`.
+    // embeddings [(grid_h/2) * (grid_w/2), 2048] at `out_dev`. When `content_hash != 0`, caches
+    // the resulting embeddings in a bounded GPU LRU cache (64 MiB) for instant multi-turn hits.
     void encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
-                      __nv_bfloat16* out_dev, cudaStream_t stream);
+                      __nv_bfloat16* out_dev, cudaStream_t stream, uint64_t content_hash = 0);
 
     [[nodiscard]] std::size_t vram_bytes() const noexcept { return weights_buf_.bytes; }
     [[nodiscard]] std::size_t scratch_bytes() const noexcept { return scratch_buf_.bytes; }
@@ -81,6 +85,31 @@ private:
     __nv_bfloat16* ws_k_       = nullptr;  // [16, N, 72]
     __nv_bfloat16* ws_v_       = nullptr;  // [16, N, 72]
     __nv_bfloat16* ws_tmp_     = nullptr;  // [N, 1152]
+
+    // Bounded GPU LRU cache of encoded vision embeddings keyed by (content_hash, grid_h, grid_w).
+    struct EmbedCacheKey {
+        uint64_t hash  = 0;
+        int32_t grid_h = 0;
+        int32_t grid_w = 0;
+        bool operator==(const EmbedCacheKey& o) const noexcept {
+            return hash == o.hash && grid_h == o.grid_h && grid_w == o.grid_w;
+        }
+    };
+    struct EmbedCacheKeyHash {
+        std::size_t operator()(const EmbedCacheKey& k) const noexcept {
+            return static_cast<std::size_t>(k.hash ^ (uint64_t(k.grid_h) << 32) ^ uint64_t(k.grid_w));
+        }
+    };
+    struct EmbedCacheEntry {
+        EmbedCacheKey key;
+        DeviceBuffer buf;
+    };
+    static constexpr std::size_t kEmbedCacheMaxBytes   = 64ULL << 20;
+    static constexpr std::size_t kEmbedCacheMaxEntries = 16;
+    std::list<EmbedCacheEntry> embed_lru_;
+    std::unordered_map<EmbedCacheKey, std::list<EmbedCacheEntry>::iterator, EmbedCacheKeyHash>
+        embed_index_;
+    std::size_t embed_cache_bytes_ = 0;
 };
 
 }  // namespace qwengine::model

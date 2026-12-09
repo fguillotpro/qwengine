@@ -640,6 +640,7 @@ void Engine::Impl::process(RequestState& rq) {
                         .patches      = pimg.image.patches_bf16.data(),
                         .token_offset = pimg.token_offset,
                         .token_count  = pimg.token_count,
+                        .content_hash = pimg.image.content_hash,
                     });
                 }
                 encoded_vision                  = rt_->encode_vision(vis_inputs, reused);
