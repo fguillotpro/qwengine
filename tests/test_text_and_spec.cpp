@@ -54,6 +54,20 @@ void test_speculation_controller() {
     auto d = ctrl.decide(3, 7, 0.2f);
     require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
     require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
+
+    // Causal confidence trim: width narrows on low-confidence draws while Auto source selection
+    // stays strictly invariant to realized draft draws (no slot-0 distribution bias).
+    engine::SpeculationController df(engine::SpeculationMode::Auto,
+                                     engine::SpeculationController::kMaxDflashDrafts);
+    const std::array<float, 7> hi_q{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 7> lo_q{0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+    const std::array<float, 7> mid_exp{0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    auto d_hi = df.decide(7, 7, 0.72f, 8, hi_q, hi_q);
+    auto d_lo = df.decide(7, 7, 0.72f, 8, lo_q, mid_exp);
+    require(d_hi.source == d_lo.source, "Auto source selection must be invariant to draft draws");
+    if (d_hi.source == engine::SpecSource::Mtp) {
+        require(d_hi.k == 7 && d_lo.k == 2, "expected full width on hi_q and kmin=2 on lo_q");
+    }
     std::cout << "  speculation_controller ok\n";
 }
 

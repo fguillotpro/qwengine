@@ -663,6 +663,11 @@ void Engine::Impl::process(RequestState& rq) {
         seq_.push_back(anchor);
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), mtp_drafts.begin());
+        std::array<float, model::kStepMaxTokens> mtp_conf{};
+        std::copy(std::begin(step.mtp_conf), std::end(step.mtp_conf), mtp_conf.begin());
+        std::array<float, model::kStepMaxTokens> mtp_conf_expected{};
+        std::copy(std::begin(step.mtp_conf_expected), std::end(step.mtp_conf_expected),
+                  mtp_conf_expected.begin());
         int mtp_available = step.mtp_count;
         decision          = feed(std::span<const TokenId>(&anchor, 1));
 
@@ -729,7 +734,10 @@ void Engine::Impl::process(RequestState& rq) {
                 if (look_n > 0) look_p = std::exp(lookup_.log_probability());
             }
             const engine::SpecDecision choice =
-                controller_->decide(std::min(mtp_available, kmax), look_n, look_p);
+                controller_->decide(std::min(mtp_available, kmax), look_n, look_p, 0,
+                                    std::span<const float>(mtp_conf.data(), std::size_t(mtp_available)),
+                                    std::span<const float>(mtp_conf_expected.data(),
+                                                           std::size_t(mtp_available)));
             record_timed();
             std::span<const std::int32_t> drafts;
             if (choice.source == engine::SpecSource::Mtp) {
@@ -780,6 +788,9 @@ void Engine::Impl::process(RequestState& rq) {
             seq_.insert(seq_.end(), licensed.begin(), licensed.end());
             anchor = licensed.back();
             std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), mtp_drafts.begin());
+            std::copy(std::begin(r.mtp_conf), std::end(r.mtp_conf), mtp_conf.begin());
+            std::copy(std::begin(r.mtp_conf_expected), std::end(r.mtp_conf_expected),
+                      mtp_conf_expected.begin());
             mtp_available = r.mtp_count;
             decision      = feed(licensed);
             if (local_.decode_steps % 32 == 0) publish_stats();
