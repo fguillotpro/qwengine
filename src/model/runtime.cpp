@@ -51,6 +51,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 
     try {
         SafetensorsModel sf(options_.model_dir);
+        if (const char* ov = std::getenv("QWENGINE_MTP_OVERRIDE"); ov != nullptr && ov[0] != '\0') {
+            const std::size_t n_ov = sf.overlay(ov);
+            spdlog::info("runtime: overlaid {} tensors from QWENGINE_MTP_OVERRIDE={}", n_ov, ov);
+        }
         WeightsOptions wopt;
         wopt.dense_bf16       = options_.dense_bf16;
         wopt.load_mtp_experts = options_.mtp;

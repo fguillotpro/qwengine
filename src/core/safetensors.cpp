@@ -356,6 +356,17 @@ SafetensorsRef SafetensorsModel::at(std::string_view name) const {
     return ref;
 }
 
+std::size_t SafetensorsModel::overlay(const std::filesystem::path& path) {
+    files_.push_back(std::make_unique<SafetensorsFile>(path));
+    const SafetensorsFile& f = *files_.back();
+    std::size_t count = 0;
+    for (const SafetensorsTensor& t : f.tensors()) {
+        index_.insert_or_assign(t.name, SafetensorsRef{&f, &t});
+        ++count;
+    }
+    return count;
+}
+
 std::vector<std::byte> SafetensorsModel::read(std::string_view name) const {
     const SafetensorsRef ref = at(name);
     std::vector<std::byte> out(ref->bytes);
