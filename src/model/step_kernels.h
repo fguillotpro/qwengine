@@ -40,6 +40,8 @@ struct alignas(16) StepOutDev {
   int32_t mtp_drafts[kStepMaxTokens];  // next model drafts (3 for MTP, 7 for DFlash2)
   int32_t target[kStepMaxTokens];    // per-column argmax of the verify logits (diagnostics)
   float target_gap[kStepMaxTokens];  // optional diagnostics: top-1 minus top-2 before MTP
+  float draft_conf[kStepMaxTokens];  // qwengine-fast: q of each next draft under its proposal
+  float draft_conf_expected[kStepMaxTokens];  // qwengine-fast: sum_x q(x)^2 of each proposal
 };
 
 // Device scratch of the step (MTP bridge/AR bookkeeping).
@@ -73,6 +75,12 @@ void step_finish_single(const StepInDev* in, StepOutDev* out, cudaStream_t s);
 
 // Optional verification diagnostics. No launch on the production path.
 void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStream_t s);
+
+// qwengine-fast: out.draft_conf[j] = probability of out.mtp_drafts[j] in dists[j] (j < slots) and
+// out.draft_conf_expected[j] = sum_x dists[j](x)^2 (its expectation before the draft is drawn); both
+// 1 when the distribution is empty (greedy drafting). Read on the host to size the next verify.
+void step_draft_confidence(const kernels::DraftDistribution* dists, StepOutDev* out, int32_t slots,
+                           cudaStream_t s);
 
 // After speculative_accept (verify, T = k + 1): GDN fold commit count = accepted + 1.
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s);

@@ -496,6 +496,28 @@ void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStr
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void draft_confidence_kernel(const kernels::DraftDistribution* dists, StepOutDev* out,
+                                        int32_t slots) {
+  const int j = threadIdx.x;
+  if (j >= slots) return;
+  const kernels::DraftDistribution& d = dists[j];
+  const int32_t token = out->mtp_drafts[j];
+  float conf = d.n > 0 ? 0.0f : 1.0f;
+  float expected = d.n > 0 ? 0.0f : 1.0f;
+  for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
+    if (d.ids[i] == token) conf = d.probs[i];
+    expected += d.probs[i] * d.probs[i];
+  }
+  out->draft_conf[j] = conf;
+  out->draft_conf_expected[j] = expected;
+}
+
+void step_draft_confidence(const kernels::DraftDistribution* dists, StepOutDev* out, int32_t slots,
+                           cudaStream_t s) {
+  draft_confidence_kernel<<<1, 32, 0, s>>>(dists, out, slots);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s) {
   set_commit_kernel<<<1, 32, 0, s>>>(out, control);
   CUDA_CHECK(cudaGetLastError());
