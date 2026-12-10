@@ -5,8 +5,10 @@
 #include "kernels/linear/fp8/fp8_shapes.h"
 #include "kernels/linear/linear.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -105,6 +107,74 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     }
     detail::require_epilogue_pointers(epilogue);
 
+    detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream};
+    if (weight.is_int8) {
+        if (shape.a16_int8 == nullptr) {
+            throw std::invalid_argument("linear_fp8: shape has no INT8 path");
+        }
+        static const std::int32_t int8_min_override = [] {
+            const char* v = std::getenv("QWENGINE_INT8_A8_MIN_T");
+            return v ? std::atoi(v) : -1;
+        }();
+        const std::int32_t eff_min =
+            int8_min_override > 0 ? int8_min_override : shape.int8_a8_min_tokens;
+        bool use_a8 = false;
+        switch (path) {
+        case Fp8LinearPath::Auto: use_a8 = shape.a8_int8 != nullptr && tokens >= eff_min; break;
+        case Fp8LinearPath::A16: use_a8 = false; break;
+        case Fp8LinearPath::A8:
+            if (shape.a8_int8 == nullptr)
+                throw std::invalid_argument("linear_fp8: shape has no INT8 A8 path");
+            use_a8 = true;
+            break;
+        }
+        if (weight.is_h64) {
+            if (use_a8) {
+                if (shape.a8_int8_h64 == nullptr)
+                    throw std::invalid_argument("linear_fp8: shape has no INT8 H64 A8 path");
+                call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
+                shape.a8_int8_h64(call);
+            } else if (shape.a16_int8_h64 != nullptr && tokens <= [] {
+                           static const int max_t = [] {
+                               const char* v = std::getenv("QWENGINE_H64_INREG_MAX_T");
+                               return v ? std::atoi(v) : 4;
+                           }();
+                           return max_t;
+                       }()) {
+                shape.a16_int8_h64(call);
+            } else {
+                // 5 <= T < 256 (above INREG_MAX_T, or forced A16 at large T): rotate x into scratch in chunks, then run a16_int8.
+                const std::size_t row_bytes = static_cast<std::size_t>(weight.k) * sizeof(__nv_bfloat16);
+                const std::int32_t max_chunk =
+                    workspace != nullptr ? static_cast<std::int32_t>(workspace_bytes / row_bytes) : 0;
+                if (max_chunk <= 0) {
+                    throw std::invalid_argument("linear_fp8: H64 A16 workspace too small");
+                }
+                auto* x_rot = static_cast<__nv_bfloat16*>(workspace);
+                for (std::int32_t off = 0; off < tokens; off += max_chunk) {
+                    const std::int32_t cnt = std::min(max_chunk, tokens - off);
+                    const LinearEpilogueParams sub_ep =
+                        detail::offset_epilogue_tokens(epilogue, off, weight.n);
+                    detail::launch_h64_bf16(x + static_cast<std::int64_t>(off) * weight.k, x_rot,
+                                            cnt, weight.k, stream);
+                    detail::Fp8Call sub = call;
+                    sub.x        = x_rot;
+                    sub.tokens   = cnt;
+                    sub.epilogue = &sub_ep;
+                    shape.a16_int8(sub);
+                }
+            }
+            return;
+        }
+        if (use_a8) {
+            call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
+            shape.a8_int8(call);
+        } else {
+            shape.a16_int8(call);
+        }
+        return;
+    }
+
     bool use_a8 = false;
     switch (path) {
     case Fp8LinearPath::Auto: use_a8 = shape.a8 != nullptr && tokens >= shape.a8_min_tokens; break;
@@ -114,8 +184,6 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
         use_a8 = true;
         break;
     }
-
-    detail::Fp8Call call{x, tokens, weight.codes, weight.scales, &epilogue, {}, stream};
     if (use_a8) {
         call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
         shape.a8(call);

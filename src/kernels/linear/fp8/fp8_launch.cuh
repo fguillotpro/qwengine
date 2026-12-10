@@ -22,7 +22,7 @@ namespace qwengine::kernels::detail {
 
 // Decode-width launches (GEMV, SIMT, K-split) are programmatic dependents of the preceding kernel
 // (kernels/common/pdl.cuh): their first weight codes stream in while that kernel finishes.
-template <class Geometry, LinearEpilogue Kind, class Schedule>
+template <class Geometry, LinearEpilogue Kind, class Schedule, bool Int8 = false, bool H64 = false>
 void launch_fp8_gemv(const Fp8Call& call) {
     using Traits                 = EpilogueTraits<Kind>;
     constexpr bool kPair         = Traits::kPair;
@@ -30,13 +30,14 @@ void launch_fp8_gemv(const Fp8Call& call) {
     using Rows = std::conditional_t<kPair, Fp8SwiGluRows<kStoredPerWarp, Geometry::kOutputRows / 2>,
                                     Fp8GemvIdentityRows>;
     const auto output = Traits::make(*call.epilogue, Geometry::kOutputRows);
-    CUDA_CHECK(pdl_launch(fp8_gemv_kernel<Geometry, Schedule, typename Traits::Output, Rows, kPair>,
-                          dim3(Geometry::kOutputRows / Schedule::kRowsPerCta), dim3(Schedule::kThreads),
-                          0, call.stream, call.x, call.codes, call.scales, output, Rows{}));
+    CUDA_CHECK(pdl_launch(
+        fp8_gemv_kernel<Geometry, Schedule, typename Traits::Output, Rows, kPair, Int8, H64>,
+        dim3(Geometry::kOutputRows / Schedule::kRowsPerCta), dim3(Schedule::kThreads), 0,
+        call.stream, call.x, call.codes, call.scales, output, Rows{}));
 }
 
 template <class Geometry, LinearEpilogue Kind, int Capacity, class Schedule,
-          bool FullColumns = false>
+          bool FullColumns = false, bool Int8 = false, bool H64 = false>
 void launch_fp8_simt(const Fp8Call& call) {
     using Traits                 = EpilogueTraits<Kind>;
     constexpr bool kPair         = Traits::kPair;
@@ -48,12 +49,12 @@ void launch_fp8_simt(const Fp8Call& call) {
     const auto output = Traits::make(*call.epilogue, Geometry::kOutputRows);
     if (FullColumns || call.tokens == Capacity) {
         CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output,
-                                              Rows, kPair, false>,
+                                              Rows, kPair, false, Int8, H64>,
                               dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x,
                               call.codes, call.scales, output, Rows{}, Capacity));
     } else {
         CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output,
-                                              Rows, kPair, true>,
+                                              Rows, kPair, true, Int8, H64>,
                               dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x,
                               call.codes, call.scales, output, Rows{}, int(call.tokens)));
     }
@@ -75,7 +76,7 @@ void launch_fp8_a16_chunks(const Fp8Call& call) {
 }
 
 // K-split BF16 MMA over sixteen-row CTAs (elementwise and SwiGLU pair outputs); T <= TileTokens.
-template <class Geometry, LinearEpilogue Kind, int TileTokens, class Schedule>
+template <class Geometry, LinearEpilogue Kind, int TileTokens, class Schedule, bool Int8 = false>
 void launch_fp8_ksplit(const Fp8Call& call) {
     using Traits = EpilogueTraits<Kind>;
     static_assert(output_row_group<typename Traits::Output>() == 1);
@@ -83,13 +84,13 @@ void launch_fp8_ksplit(const Fp8Call& call) {
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
     CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
-                                                    typename Traits::Output, true, Traits::kPair>,
+                                                    typename Traits::Output, true, Traits::kPair, Int8>,
                           dim3(kBlocks), dim3(Schedule::kThreads), 0, call.stream, call.x, call.codes,
                           call.scales, output, int(call.tokens)));
 }
 
 // Tiled A16 BF16 MMA for any epilogue (pairs, 4-row groups, elementwise).
-template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens>
+template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens, bool Int8 = false>
 void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     using Traits         = EpilogueTraits<Kind>;
     constexpr bool kPair = Traits::kPair;
@@ -97,7 +98,7 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
                                     Fp8SwiGluRows<Schedule::kBlockRows / 2, Geometry::kOutputRows / 2>,
                                     Fp8GemvIdentityRows>;
     using Output          = typename Traits::Output;
-    constexpr auto kernel = fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Output, Rows, kPair>;
+    constexpr auto kernel = fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Output, Rows, kPair, Int8>;
     constexpr int row_tiles = Geometry::kOutputRows / Schedule::kBlockRows;
     static_assert(Schedule::kRowFast || row_tiles <= 65535);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
@@ -115,14 +116,14 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Geometry, LinearEpilogue Kind, class Schedule>
+template <class Geometry, LinearEpilogue Kind, class Schedule, bool Int8 = false>
 void launch_fp8_a16_gemm(const Fp8Call& call) {
     static_assert((Geometry::kOutputRows % Schedule::kBlockRows) == 0);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
     if ((call.tokens % Schedule::kBlockTokens) == 0) {
-        launch_fp8_a16_gemm_tiles<Geometry, Kind, Schedule, true>(call);
+        launch_fp8_a16_gemm_tiles<Geometry, Kind, Schedule, true, Int8>(call);
     } else {
-        launch_fp8_a16_gemm_tiles<Geometry, Kind, Schedule, false>(call);
+        launch_fp8_a16_gemm_tiles<Geometry, Kind, Schedule, false, Int8>(call);
     }
 }
 
@@ -140,23 +141,25 @@ using Fp8A16GemmTile32K128 = Fp8A16GemmSchedule<32, 32, 128, 32, 8, 2, 4>;
 // GEMM above.
 template <class Geometry, LinearEpilogue Kind, Fp8LaunchFn Small,
           class Medium = Fp8A16GemmTile64, class Large = Fp8A16GemmTile128,
-          int MediumMaxTokens = Medium::kBlockTokens>
+          int MediumMaxTokens = Medium::kBlockTokens, bool Int8 = false>
 void launch_fp8_a16_any(const Fp8Call& call) {
     if (call.tokens <= kFp8A16MaxVerifyTokens) return Small(call);
-    if (call.tokens <= MediumMaxTokens) return launch_fp8_a16_gemm<Geometry, Kind, Medium>(call);
-    launch_fp8_a16_gemm<Geometry, Kind, Large>(call);
+    if (call.tokens <= MediumMaxTokens)
+        return launch_fp8_a16_gemm<Geometry, Kind, Medium, Int8>(call);
+    launch_fp8_a16_gemm<Geometry, Kind, Large, Int8>(call);
 }
 
 // launch_fp8_a16_any for narrow-N shapes: 32 x 32 tiles up to T = 256, 64 x 128 above.
-template <class Geometry, LinearEpilogue Kind, Fp8LaunchFn Small>
+template <class Geometry, LinearEpilogue Kind, Fp8LaunchFn Small, bool Int8 = false>
 void launch_fp8_a16_narrow(const Fp8Call& call) {
     if (call.tokens > kFp8A16MaxVerifyTokens && call.tokens <= 64) {
-        return launch_fp8_a16_gemm<Geometry, Kind, Fp8A16GemmTile32K128>(call);
+        return launch_fp8_a16_gemm<Geometry, Kind, Fp8A16GemmTile32K128, Int8>(call);
     }
-    launch_fp8_a16_any<Geometry, Kind, Small, Fp8A16GemmTile32, Fp8A16GemmTile128, 256>(call);
+    launch_fp8_a16_any<Geometry, Kind, Small, Fp8A16GemmTile32, Fp8A16GemmTile128, 256, Int8>(call);
 }
 
-template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens>
+template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens,
+          Fp8MmaMode Mode = Fp8MmaMode::Fp8>
 void launch_fp8_a8_mma(const Fp8Call& call) {
     using Traits         = EpilogueTraits<Kind>;
     constexpr bool kPair = Traits::kPair;
@@ -166,7 +169,8 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
     using Output = typename Traits::Output;
     static_assert((Geometry::kOutputRows % Schedule::kBlockRows) == 0);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
-    constexpr auto kernel = fp8_mma_kernel<Geometry, Schedule, FullTokens, Output, Rows, kPair>;
+    constexpr auto kernel =
+        fp8_mma_kernel<Geometry, Schedule, FullTokens, Output, Rows, kPair, Mode>;
     const int row_tiles   = Geometry::kOutputRows / Schedule::kBlockRows;
     const int token_tiles = div_up(call.tokens, Schedule::kBlockTokens);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
@@ -181,14 +185,23 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
 }
 
 // Quantizes the activations, then runs Small for T <= SmallLimit and Large otherwise.
-template <class Geometry, LinearEpilogue Kind, class Small, int SmallLimit, class Large>
+template <class Geometry, LinearEpilogue Kind, class Small, int SmallLimit, class Large,
+          Fp8MmaMode Mode = Fp8MmaMode::Fp8>
 void launch_fp8_a8(const Fp8Call& call) {
-    launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
+    if constexpr (Mode == Fp8MmaMode::Int8Token) {
+        launch_int8_a8_quantize_h64_token(call.x, call.tokens, Geometry::kInputRows, call.a8,
+                                          call.stream);
+    } else if constexpr (Mode == Fp8MmaMode::Int8Block64) {
+        launch_int8_a8_quantize_block64(call.x, call.tokens, Geometry::kInputRows, call.a8,
+                                        call.stream);
+    } else {
+        launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
+    }
     const auto run = [&]<class Schedule>() {
         if ((call.tokens % Schedule::kBlockTokens) == 0) {
-            launch_fp8_a8_mma<Geometry, Kind, Schedule, true>(call);
+            launch_fp8_a8_mma<Geometry, Kind, Schedule, true, Mode>(call);
         } else {
-            launch_fp8_a8_mma<Geometry, Kind, Schedule, false>(call);
+            launch_fp8_a8_mma<Geometry, Kind, Schedule, false, Mode>(call);
         }
     };
     if (call.tokens <= SmallLimit) {

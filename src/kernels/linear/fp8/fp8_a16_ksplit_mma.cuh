@@ -25,7 +25,7 @@
 namespace qwengine::kernels::detail {
 
 template <class Geometry, int ActiveTokens, class Schedule, class Output,
-          bool MaskedColumns = false, bool PairRows = false>
+          bool MaskedColumns = false, bool PairRows = false, bool Int8 = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ksplit_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
@@ -143,10 +143,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                 return static_cast<unsigned>(
                     *reinterpret_cast<const std::uint16_t*>(&code_shared[row][offset]));
             };
-            const unsigned a0 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col));
-            const unsigned a1 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col));
-            const unsigned a2 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid, code_col + 8));
-            const unsigned a3 = fp8_e4m3x2_to_bf16x2_bits(load_code_pair(gid + 8, code_col + 8));
+            auto widen = [](unsigned p) -> unsigned {
+                if constexpr (Int8) return s8x2_to_bf16x2_bits(p);
+                else return fp8_e4m3x2_to_bf16x2_bits(p);
+            };
+            const unsigned a0 = widen(load_code_pair(gid, code_col));
+            const unsigned a1 = widen(load_code_pair(gid + 8, code_col));
+            const unsigned a2 = widen(load_code_pair(gid, code_col + 8));
+            const unsigned a3 = widen(load_code_pair(gid + 8, code_col + 8));
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                 unsigned b0;

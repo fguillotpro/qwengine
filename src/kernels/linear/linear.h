@@ -55,10 +55,12 @@
 namespace qwengine::kernels {
 
 struct Fp8RowWeight {
-    const std::uint8_t* codes     = nullptr;  // E4M3FN [n][k], 16-byte aligned
+    const std::uint8_t* codes     = nullptr;  // E4M3FN or symmetric INT8 [n][k], 16-byte aligned
     const __nv_bfloat16* scales   = nullptr;  // BF16 [n], 4-byte aligned
     std::int32_t n                = 0;
     std::int32_t k                = 0;
+    bool is_int8                  = false;
+    bool is_h64                   = false;
 };
 
 struct Bf16Weight {
@@ -174,6 +176,12 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
 // On-GPU startup quantization helpers.
 void quantize_bf16_to_fp8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                               std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream);
+
+void quantize_bf16_to_int8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                               std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream);
+
+void quantize_bf16_to_int8_h64_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                                   std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream);
 
 void quantize_bf16_to_nvfp4_experts(const __nv_bfloat16* src, std::int32_t experts, std::int32_t n,
                                     std::int32_t k, bool interleave_gate_up, std::uint8_t* codes,

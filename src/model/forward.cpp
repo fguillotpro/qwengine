@@ -27,7 +27,7 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-k::Fp8RowWeight fp8(const Fp8Weight& w) { return {w.codes, w.scales, w.n, w.k}; }
+k::Fp8RowWeight fp8(const Fp8Weight& w) { return {w.codes, w.scales, w.n, w.k, w.is_int8, w.is_h64}; }
 k::Bf16Weight bf16(const Bf16Weight& w) { return {w.data, w.n, w.k}; }
 
 }  // namespace
@@ -83,21 +83,48 @@ void Forward::join_aux(cudaStream_t s) {
     check(cudaStreamWaitEvent(s, aux_join_, 0), "aux join wait");
 }
 
+namespace {
+void slice_linear_ws(const Workspace& ws, const ForwardContext& ctx, int32_t T, cudaStream_t s,
+                     void*& ptr, std::size_t& bytes) {
+    ptr   = ws.linear_ws;
+    bytes = ws.linear_ws_bytes;
+    if (ptr == nullptr || bytes < 1024) return;
+    const std::size_t aux_slice =
+        std::min<std::size_t>(std::size_t(2) << 20, (bytes / 3) & ~std::size_t(255));
+    if (aux_slice == 0) return;
+    if (s != nullptr && s == ctx.aux_stream) {
+        const std::size_t off = (bytes - 2 * aux_slice) & ~std::size_t(255);
+        ptr   = static_cast<char*>(ws.linear_ws) + off;
+        bytes = aux_slice;
+    } else if (s != nullptr && s == ctx.bg_stream) {
+        const std::size_t off = (bytes - aux_slice) & ~std::size_t(255);
+        ptr   = static_cast<char*>(ws.linear_ws) + off;
+        bytes = bytes - off;
+    } else if (T <= 64) {
+        bytes = (bytes - 2 * aux_slice) & ~std::size_t(255);
+    }
+}
+} // namespace
+
 void Forward::dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
-    Workspace& ws = *ctx_.ws;
+    void* ws_ptr = nullptr;
+    std::size_t ws_bytes = 0;
+    slice_linear_ws(*ctx_.ws, ctx_, T, s, ws_ptr, ws_bytes);
     if (ctx_.dense_bf16) {
-        k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+        k::linear_bf16(x, T, {w.bf16, w.n, w.k}, ep, ctx_.cublas, ws_ptr, ws_bytes, s);
     } else {
         const k::Fp8LinearPath path = w.n == dims::kVocab ? k::Fp8LinearPath::Auto : ctx_.fp8_path;
-        k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, path);
+        k::linear_fp8(x, T, fp8(w), ep, ws_ptr, ws_bytes, s, path);
     }
 }
 
 void Forward::dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
-    Workspace& ws = *ctx_.ws;
-    k::linear_bf16(x, T, bf16(w), ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+    void* ws_ptr = nullptr;
+    std::size_t ws_bytes = 0;
+    slice_linear_ws(*ctx_.ws, ctx_, T, s, ws_ptr, ws_bytes);
+    k::linear_bf16(x, T, bf16(w), ep, ctx_.cublas, ws_ptr, ws_bytes, s);
 }
 
 void Forward::embed(const StepIo& io, cudaStream_t s) {
@@ -113,7 +140,7 @@ void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
     Workspace& ws = *ctx_.ws;
     if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= k::kGrNormDownMaxTokens) {
         k::gr_norm_down(X, T, hc_norm, inject, down.codes, down.scales, ws.Xn,
-                        inject ? ws.inj : nullptr, ws.r, s);
+                        inject ? ws.inj : nullptr, ws.r, s, down.is_int8, down.is_h64);
         return;
     }
     k::gr_norm(X, T, hc_norm, inject, ws.Xn, inject ? ws.inj : nullptr, s);

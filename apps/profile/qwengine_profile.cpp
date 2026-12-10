@@ -95,7 +95,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
 
-    auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k}; };
+    auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k, w.is_int8, w.is_h64}; };
     auto bf16 = [](const Bf16Weight& w) -> k::Bf16Weight { return {w.data, w.n, w.k}; };
     auto dense_fp8 = [&](const __nv_bfloat16* x, const Fp8Weight& w, const k::LinearEpilogueParams& ep) {
         k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, rt.options().fp8_path);
@@ -129,7 +129,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             // Attention GR read (split into gr_norm_down vs gr_up)
             us["03a_attn_gr_down_x40"] += timer.measure_us(s, [&] {
                 k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
-                                L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                                L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s, L.attn_gr.down.is_int8, L.attn_gr.down.is_h64);
             });
             us["03b_attn_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
@@ -186,7 +186,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             // MLP GR read (split into gr_norm_down vs gr_up)
             us["10a_mlp_gr_down_x40"] += timer.measure_us(s, [&] {
                 k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
-                                L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                                L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s, L.mlp_gr.down.is_int8, L.mlp_gr.down.is_h64);
             });
             us["10b_mlp_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));

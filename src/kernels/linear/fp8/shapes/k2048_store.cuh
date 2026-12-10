@@ -23,36 +23,45 @@ using Tile8          = Fp8A16KSplitSchedule<8, 8, 2, Fp8A16KSplitCache::Default,
                                             Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 using Tile16         = Fp8A16KSplitSchedule<8, 16, 2>;
 
-template <int N, bool MmaTile8 = false>
+template <int N, bool MmaTile8 = false, bool Int8 = false, bool H64 = false>
 void launch_a16_tile(const Fp8Call& call) {
     using Geometry = Fp8Geometry<N, 2048>;
-    if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
-    if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>(call);
-    if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>(call);
+    if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8, H64>(call);
+    if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2, false, Int8, H64>(call);
+    if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4, false, Int8, H64>(call);
     if (call.tokens <= 8) {
-        if constexpr (MmaTile8) {
-            return launch_fp8_ksplit<Geometry, kKind, 8, Tile8>(call);
+        if constexpr (MmaTile8 && !H64) {
+            return launch_fp8_ksplit<Geometry, kKind, 8, Tile8, Int8>(call);
         } else {
-            return launch_fp8_simt<Geometry, kKind, 8, C8>(call);
+            return launch_fp8_simt<Geometry, kKind, 8, C8, false, Int8, H64>(call);
         }
     }
-    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
+    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16, Int8>(call);
 }
 
 // A16 for any T: SIMT/GEMV for T <= 8 (bit-exact across T=1..8), K-split for T <= 16, tiled A16 GEMM above.
-template <int N, bool MmaTile8 = false>
+template <int N, bool MmaTile8 = false, bool Int8 = false>
 void launch_a16(const Fp8Call& call) {
     if constexpr (N <= 2048) {
-        launch_fp8_a16_narrow<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>>(call);
+        launch_fp8_a16_narrow<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8, Int8>, Int8>(
+            call);
     } else {
-        launch_fp8_a16_any<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>>(call);
+        launch_fp8_a16_any<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8, Int8>,
+                           Fp8A16GemmTile64, Fp8A16GemmTile128, Fp8A16GemmTile64::kBlockTokens,
+                           Int8>(call);
     }
 }
 
-template <int N, int SmallLimit>
+template <int N>
+void launch_a16_int8_h64(const Fp8Call& call) {
+    launch_a16_tile<N, false, true, true>(call);
+}
+
+template <int N, int SmallLimit, Fp8MmaMode Mode = Fp8MmaMode::Fp8>
 void launch_a8(const Fp8Call& call) {
-    launch_fp8_a8<Fp8Geometry<N, 2048>, kKind, Fp8A8SmallTokenSchedule, SmallLimit,
-                  Fp8A8DefaultSchedule>(call);
+    using Large = std::conditional_t<Mode != Fp8MmaMode::Fp8, Fp8A8GroupedSchedule, Fp8A8DefaultSchedule>;
+    launch_fp8_a8<Fp8Geometry<N, 2048>, kKind, Fp8A8SmallTokenSchedule, SmallLimit, Large, Mode>(
+        call);
 }
 
 } // namespace qwengine::kernels::detail::k2048_store

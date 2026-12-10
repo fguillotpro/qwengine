@@ -35,6 +35,6 @@ inline constexpr std::int32_t kGrNormDownMaxTokens = 16;
 void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
-                  __nv_bfloat16* r, cudaStream_t stream);
+                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8 = false, bool is_h64 = false);
 
 }  // namespace qwengine::kernels

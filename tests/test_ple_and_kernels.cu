@@ -386,6 +386,254 @@ void test_gr_norm_down_equivalence() {
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
 }
 
+
+void test_int8_a8w8_and_gr() {
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    // 1. Verify INT8 A8W8 (T=512, block-64 mma_s8) and INT8 A16 (T=4, SIMT) against exact FP32 on [2048, 2048] StoreBf16.
+    constexpr int N = 2048, K = 2048, T = 512;
+    std::vector<__nv_bfloat16> h_w(std::size_t(N) * K), h_x(std::size_t(T) * K);
+    for (auto& v : h_w) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : h_x) v = __float2bfloat16_rn(dist(rng));
+
+    DeviceBuffer d_w(h_w.size() * 2), d_x(h_x.size() * 2);
+    DeviceBuffer d_codes(std::size_t(N) * K), d_scales(std::size_t(N) * 2);
+    DeviceBuffer d_out_a8(std::size_t(T) * N * 2), d_out_a16(std::size_t(T) * N * 2);
+    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+    quantize_bf16_to_int8_row(static_cast<const __nv_bfloat16*>(d_w.p), N, K,
+                              static_cast<uint8_t*>(d_codes.p),
+                              static_cast<__nv_bfloat16*>(d_scales.p), nullptr);
+
+    Fp8RowWeight w{static_cast<const uint8_t*>(d_codes.p),
+                   static_cast<const __nv_bfloat16*>(d_scales.p), N, K, /*is_int8=*/true};
+    const std::size_t ws_bytes = linear_fp8_workspace_bytes(N, K, T);
+    DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+    linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+               linear_store_bf16(static_cast<__nv_bfloat16*>(d_out_a8.p)),
+               d_ws.p, d_ws.bytes, nullptr, Fp8LinearPath::A8);
+    linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+               linear_store_bf16(static_cast<__nv_bfloat16*>(d_out_a16.p)),
+               d_ws.p, d_ws.bytes, nullptr, Fp8LinearPath::A16);
+
+    std::vector<__nv_bfloat16> h_a8(std::size_t(T) * N), h_a16(std::size_t(T) * N);
+    CUDA_CHECK(cudaMemcpy(h_a8.data(), d_out_a8.p, d_out_a8.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_a16.data(), d_out_a16.p, d_out_a16.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    double err_a8_vs_a16 = 0.0, ref_sq = 0.0;
+    for (std::size_t i = 0; i < h_a8.size(); ++i) {
+        const double a = __bfloat162float(h_a8[i]);
+        const double b = __bfloat162float(h_a16[i]);
+        err_a8_vs_a16 += (a - b) * (a - b);
+        ref_sq += b * b;
+    }
+    const double rel_a8 = std::sqrt(err_a8_vs_a16 / ref_sq);
+    // Spot-check first 8 tokens x 64 rows vs exact CPU FP32 reference
+    double err_cpu = 0.0, ref_cpu = 0.0;
+    for (int t = 0; t < 8; ++t) {
+        for (int n = 0; n < 64; ++n) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) {
+                acc += double(__bfloat162float(h_x[std::size_t(t) * K + k])) *
+                       double(__bfloat162float(h_w[std::size_t(n) * K + k]));
+            }
+            const double got = __bfloat162float(h_a8[std::size_t(t) * N + n]);
+            err_cpu += (got - acc) * (got - acc);
+            ref_cpu += acc * acc;
+        }
+    }
+    const double rel_cpu = std::sqrt(err_cpu / ref_cpu);
+    std::cout << "  int8 A8W8 vs A16 rel_rmse=" << rel_a8 << " vs_fp32_cpu=" << rel_cpu << "\n";
+    require(rel_a8 < 0.015 && rel_cpu < 0.02, "int8 A8W8 numerical check failed");
+
+    // 2. Verify fused gr_norm_down(is_int8=true) against unfused gr_norm + linear_fp8(is_int8=true).
+    constexpr int TG = 5;
+    std::vector<float> h_X(TG * dims::kStreamHidden), h_norm(dims::kStreamHidden);
+    std::vector<__nv_bfloat16> h_inj(4 * dims::kStreamHidden), h_down(dims::kGrLowRank * dims::kStreamHidden);
+    for (auto& v : h_X) v = dist(rng);
+    for (auto& v : h_norm) v = 1.0f + 0.1f * dist(rng);
+    for (auto& v : h_inj) v = __float2bfloat16_rn(0.05f * dist(rng));
+    for (auto& v : h_down) v = __float2bfloat16_rn(0.2f * dist(rng));
+
+    DeviceBuffer d_X(h_X.size() * 4), d_norm(h_norm.size() * 4), d_inj(h_inj.size() * 2);
+    DeviceBuffer d_down_bf16(h_down.size() * 2), d_down_codes(h_down.size()), d_down_scales(dims::kGrLowRank * 2);
+    CUDA_CHECK(cudaMemcpy(d_X.p, h_X.data(), d_X.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm.p, h_norm.data(), d_norm.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), d_inj.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_down_bf16.p, h_down.data(), d_down_bf16.bytes, cudaMemcpyHostToDevice));
+    quantize_bf16_to_int8_row(static_cast<const __nv_bfloat16*>(d_down_bf16.p), dims::kGrLowRank,
+                              dims::kStreamHidden, static_cast<uint8_t*>(d_down_codes.p),
+                              static_cast<__nv_bfloat16*>(d_down_scales.p), nullptr);
+    DeviceBuffer d_Xn1(TG * dims::kStreamHidden * 2), d_Xn2(TG * dims::kStreamHidden * 2);
+    DeviceBuffer d_inj1(TG * 4 * 4), d_inj2(TG * 4 * 4);
+    DeviceBuffer d_r1(TG * dims::kGrLowRankPadded * 2), d_r2(TG * dims::kGrLowRankPadded * 2);
+    d_r1.fill(0);
+    d_r2.fill(0);
+
+    gr_norm(static_cast<const float*>(d_X.p), TG, static_cast<const float*>(d_norm.p),
+            static_cast<const __nv_bfloat16*>(d_inj.p), static_cast<__nv_bfloat16*>(d_Xn1.p),
+            static_cast<float*>(d_inj1.p), nullptr);
+    Fp8RowWeight wg{static_cast<const uint8_t*>(d_down_codes.p),
+                    static_cast<const __nv_bfloat16*>(d_down_scales.p), dims::kGrLowRank,
+                    dims::kStreamHidden, /*is_int8=*/true};
+    const std::size_t ws_g = linear_fp8_workspace_bytes(dims::kGrLowRank, dims::kStreamHidden, TG);
+    DeviceBuffer d_wsg(std::max<std::size_t>(ws_g, 256));
+    linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn1.p), TG, wg,
+               linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), d_wsg.p, d_wsg.bytes, nullptr);
+    gr_norm_down(static_cast<const float*>(d_X.p), TG, static_cast<const float*>(d_norm.p),
+                 static_cast<const __nv_bfloat16*>(d_inj.p),
+                 static_cast<const uint8_t*>(d_down_codes.p),
+                 static_cast<const __nv_bfloat16*>(d_down_scales.p),
+                 static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
+                 static_cast<__nv_bfloat16*>(d_r2.p), nullptr, /*is_int8=*/true);
+
+    std::vector<__nv_bfloat16> h_r1(TG * dims::kGrLowRankPadded), h_r2(TG * dims::kGrLowRankPadded);
+    CUDA_CHECK(cudaMemcpy(h_r1.data(), d_r1.p, d_r1.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_r2.data(), d_r2.p, d_r2.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double ge = 0.0, gr = 0.0;
+    for (std::size_t i = 0; i < h_r1.size(); ++i) {
+        const double a = __bfloat162float(h_r1[i]);
+        const double b = __bfloat162float(h_r2[i]);
+        ge += (a - b) * (a - b);
+        gr += a * a;
+    }
+    const double grel = std::sqrt(ge / gr);
+    std::cout << "  gr_norm_down(int8) vs unfused rel_rmse=" << grel << "\n";
+    require(grel < 1e-2, "gr_norm_down(int8) equivalence failed");
+}
+
+
+void test_int8_h64_all_paths() {
+    std::mt19937 rng(999);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    // Test H64 INT8 on [2048, 2048] across T=1 (GEMV), T=4 (SIMT), T=8 (SIMT-VPL16), T=16 (H64+ksplit), T=512 (pure INT32 mma_s8)
+    constexpr int N = 2048, K = 2048, MaxT = 512;
+    std::vector<__nv_bfloat16> h_w(std::size_t(N) * K), h_x(std::size_t(MaxT) * K);
+    for (auto& v : h_w) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : h_x) v = __float2bfloat16_rn(dist(rng));
+    // Inject strong outliers to stress-test Hadamard rotation!
+    for (int t = 0; t < MaxT; ++t) h_x[std::size_t(t) * K + 7] = __float2bfloat16_rn(18.0f);
+
+    DeviceBuffer d_w(h_w.size() * 2), d_x(h_x.size() * 2);
+    DeviceBuffer d_codes(std::size_t(N) * K), d_scales(std::size_t(N) * 2);
+    DeviceBuffer d_out(std::size_t(MaxT) * N * 2);
+    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+    quantize_bf16_to_int8_h64_row(static_cast<const __nv_bfloat16*>(d_w.p), N, K,
+                                  static_cast<uint8_t*>(d_codes.p),
+                                  static_cast<__nv_bfloat16*>(d_scales.p), nullptr);
+
+    Fp8RowWeight w{static_cast<const uint8_t*>(d_codes.p),
+                   static_cast<const __nv_bfloat16*>(d_scales.p), N, K, /*is_int8=*/true, /*is_h64=*/true};
+    const std::size_t ws_bytes = linear_fp8_workspace_bytes(N, K, MaxT);
+    DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+
+    // Exact CPU reference for first 16 tokens x 64 rows
+    std::vector<double> ref(16 * 64, 0.0);
+    for (int t = 0; t < 16; ++t) {
+        for (int n = 0; n < 64; ++n) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) {
+                acc += double(__bfloat162float(h_x[std::size_t(t) * K + k])) *
+                       double(__bfloat162float(h_w[std::size_t(n) * K + k]));
+            }
+            ref[t * 64 + n] = acc;
+        }
+    }
+
+    std::vector<__nv_bfloat16> h_t4;
+    for (int T : {1, 4, 8, 16, 512}) {
+        const auto path = (T == 512) ? Fp8LinearPath::A8 : Fp8LinearPath::Auto;
+        linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
+                   linear_store_bf16(static_cast<__nv_bfloat16*>(d_out.p)),
+                   d_ws.p, d_ws.bytes, nullptr, path);
+        const int chk_t = std::min(T, 16);
+        std::vector<__nv_bfloat16> h_got(std::size_t(chk_t) * N);
+        CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.p, h_got.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (T == 4) {
+            h_t4 = h_got;
+        } else if (T == 8) {
+            float max_parity = 0.0f;
+            for (std::size_t i = 0; i < h_t4.size(); ++i) {
+                max_parity = std::max(max_parity, std::abs(__bfloat162float(h_got[i]) - __bfloat162float(h_t4[i])));
+            }
+            require(max_parity == 0.0f, "int8_h64 T=4 vs T=8 must be bit-exact");
+        }
+        double esq = 0.0, rsq = 0.0;
+        for (int t = 0; t < chk_t; ++t) {
+            for (int n = 0; n < 64; ++n) {
+                const double g = __bfloat162float(h_got[std::size_t(t) * N + n]);
+                const double r = ref[t * 64 + n];
+                esq += (g - r) * (g - r);
+                rsq += r * r;
+            }
+        }
+        const double rel = std::sqrt(esq / rsq);
+        std::cout << "  int8_h64 T=" << T << " vs_fp32_cpu rel_rmse=" << rel << "\n";
+        require(rel < 0.020, "int8_h64 numerical check failed");
+    }
+
+    // Verify fused gr_norm_down(is_int8=true, is_h64=true) vs unfused gr_norm + linear_fp8(int8, h64)
+    constexpr int TG = 6;
+    std::vector<float> h_X(TG * dims::kStreamHidden), h_norm(dims::kStreamHidden);
+    std::vector<__nv_bfloat16> h_inj(4 * dims::kStreamHidden), h_down(dims::kGrLowRank * dims::kStreamHidden);
+    for (auto& v : h_X) v = dist(rng);
+    for (auto& v : h_norm) v = 1.0f + 0.1f * dist(rng);
+    for (auto& v : h_inj) v = __float2bfloat16_rn(0.05f * dist(rng));
+    for (auto& v : h_down) v = __float2bfloat16_rn(0.2f * dist(rng));
+
+    DeviceBuffer d_X(h_X.size() * 4), d_norm(h_norm.size() * 4), d_inj(h_inj.size() * 2);
+    DeviceBuffer d_down_bf16(h_down.size() * 2), d_down_codes(h_down.size()), d_down_scales(dims::kGrLowRank * 2);
+    CUDA_CHECK(cudaMemcpy(d_X.p, h_X.data(), d_X.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm.p, h_norm.data(), d_norm.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), d_inj.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_down_bf16.p, h_down.data(), d_down_bf16.bytes, cudaMemcpyHostToDevice));
+    quantize_bf16_to_int8_h64_row(static_cast<const __nv_bfloat16*>(d_down_bf16.p), dims::kGrLowRank,
+                                  dims::kStreamHidden, static_cast<uint8_t*>(d_down_codes.p),
+                                  static_cast<__nv_bfloat16*>(d_down_scales.p), nullptr);
+    DeviceBuffer d_Xn1(TG * dims::kStreamHidden * 2), d_Xn2(TG * dims::kStreamHidden * 2);
+    DeviceBuffer d_inj1(TG * 4 * 4), d_inj2(TG * 4 * 4);
+    DeviceBuffer d_r1(TG * dims::kGrLowRankPadded * 2), d_r2(TG * dims::kGrLowRankPadded * 2);
+    d_r1.fill(0); d_r2.fill(0);
+
+    gr_norm(static_cast<const float*>(d_X.p), TG, static_cast<const float*>(d_norm.p),
+            static_cast<const __nv_bfloat16*>(d_inj.p), static_cast<__nv_bfloat16*>(d_Xn1.p),
+            static_cast<float*>(d_inj1.p), nullptr);
+    Fp8RowWeight wg{static_cast<const uint8_t*>(d_down_codes.p),
+                    static_cast<const __nv_bfloat16*>(d_down_scales.p), dims::kGrLowRank,
+                    dims::kStreamHidden, /*is_int8=*/true, /*is_h64=*/true};
+    const std::size_t ws_g = linear_fp8_workspace_bytes(dims::kGrLowRank, dims::kStreamHidden, TG);
+    DeviceBuffer d_wsg(std::max<std::size_t>(ws_g, 256));
+    linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn1.p), TG, wg,
+               linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), d_wsg.p, d_wsg.bytes, nullptr);
+    gr_norm_down(static_cast<const float*>(d_X.p), TG, static_cast<const float*>(d_norm.p),
+                 static_cast<const __nv_bfloat16*>(d_inj.p),
+                 static_cast<const uint8_t*>(d_down_codes.p),
+                 static_cast<const __nv_bfloat16*>(d_down_scales.p),
+                 static_cast<__nv_bfloat16*>(d_Xn2.p), static_cast<float*>(d_inj2.p),
+                 static_cast<__nv_bfloat16*>(d_r2.p), nullptr, /*is_int8=*/true, /*is_h64=*/true);
+
+    std::vector<__nv_bfloat16> h_r1(TG * dims::kGrLowRankPadded), h_r2(TG * dims::kGrLowRankPadded);
+    CUDA_CHECK(cudaMemcpy(h_r1.data(), d_r1.p, d_r1.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_r2.data(), d_r2.p, d_r2.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double ge = 0.0, gr = 0.0;
+    for (std::size_t i = 0; i < h_r1.size(); ++i) {
+        const double a = __bfloat162float(h_r1[i]);
+        const double b = __bfloat162float(h_r2[i]);
+        ge += (a - b) * (a - b);
+        gr += a * a;
+    }
+    const double grel = std::sqrt(ge / gr);
+    std::cout << "  gr_norm_down(int8,h64) vs unfused rel_rmse=" << grel << "\n";
+    require(grel < 1e-2, "gr_norm_down(int8,h64) equivalence failed");
+}
+
 }  // namespace
 
 int main() {
@@ -395,6 +643,8 @@ int main() {
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
+    test_int8_a8w8_and_gr();
+    test_int8_h64_all_paths();
     std::cout << "PASS\n";
     return 0;
 }

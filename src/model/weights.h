@@ -29,6 +29,8 @@ struct Fp8Weight {
     const __nv_bfloat16* scales = nullptr;
     const __nv_bfloat16* bf16   = nullptr;
     std::int32_t n = 0, k = 0;
+    bool is_int8 = false;
+    bool is_h64  = false;
 };
 
 struct Bf16Weight {

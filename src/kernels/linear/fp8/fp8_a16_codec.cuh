@@ -26,6 +26,14 @@ __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
     return result.bits;
 }
 
+__device__ __forceinline__ unsigned s8x2_to_bf16x2_bits(unsigned packed) {
+    const float lo = __int2float_rn(static_cast<std::int8_t>(packed & 0xffu));
+    const float hi = __int2float_rn(static_cast<std::int8_t>((packed >> 8) & 0xffu));
+    Fp8A16PairBits result;
+    result.pair = __floats2bfloat162_rn(lo, hi);
+    return result.bits;
+}
+
 __device__ __forceinline__ int fp8_a16_shared_col_64(int row, int col) {
     return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }

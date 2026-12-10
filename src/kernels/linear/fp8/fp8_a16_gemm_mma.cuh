@@ -68,7 +68,7 @@ struct Fp8A16GemmSchedule {
 };
 
 template <class Geometry, class Schedule, bool FullTokens, class Output,
-          class RowPolicy = Fp8GemvIdentityRows, bool PairRows = false>
+          class RowPolicy = Fp8GemvIdentityRows, bool PairRows = false, bool Int8 = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_gemm_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
@@ -165,7 +165,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
                 const int col         = col32 + half_lane * 2;
                 const unsigned packed = static_cast<unsigned>(
                     *reinterpret_cast<const std::uint16_t*>(&code_shared[row * BK + col]));
-                const unsigned widened = fp8_e4m3x2_to_bf16x2_bits(packed);
+                const unsigned widened = Int8 ? s8x2_to_bf16x2_bits(packed)
+                                              : fp8_e4m3x2_to_bf16x2_bits(packed);
                 store_vec(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)], widened);
             }
         }

@@ -12,6 +12,7 @@
 // same weight/decode mainloop without materializing a packed parent output.
 
 #include "kernels/common/l2.cuh"
+#include "kernels/common/hadamard.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
@@ -118,10 +119,16 @@ __device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {
     return static_cast<float2>(value);
 }
 
-template <int Values, int Rows, int AccumulatorChains>
+__device__ __forceinline__ float2 decode_s8x2(std::uint16_t storage) {
+    const int s = static_cast<int>(storage);
+    return make_float2(__int2float_rn((s << 24) >> 24), __int2float_rn((s << 16) >> 24));
+}
+
+template <bool Int8 = false, bool H64 = false, int Values, int Rows, int AccumulatorChains>
 __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&codes)[Rows],
                                                 const __nv_bfloat16* activation_ptr,
-                                                float (&accumulators)[Rows][AccumulatorChains]) {
+                                                float (&accumulators)[Rows][AccumulatorChains],
+                                                int lane = 0) {
     std::uint32_t act_words[Values / 2];
     if constexpr (Values == 4) {
         const uint2 packed = load_vec<uint2>(activation_ptr);
@@ -130,7 +137,7 @@ __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&code
     } else {
 #pragma unroll
         for (int chunk = 0; chunk < Values / 8; ++chunk) {
-            const uint4 packed     = load_vec<uint4>(activation_ptr + chunk * 8);
+            const uint4 packed       = load_vec<uint4>(activation_ptr + chunk * 8);
             act_words[chunk * 4]     = packed.x;
             act_words[chunk * 4 + 1] = packed.y;
             act_words[chunk * 4 + 2] = packed.z;
@@ -138,18 +145,42 @@ __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&code
         }
     }
     constexpr int kChainMask = AccumulatorChains - 1;
+    if constexpr (H64) {
+        float av[Values];
 #pragma unroll
-    for (int pair = 0; pair < Values / 2; ++pair) {
-        const float2 activation = bf16x2_bits_to_float2(act_words[pair]);
+        for (int pair = 0; pair < Values / 2; ++pair) {
+            const float2 f = bf16x2_bits_to_float2(act_words[pair]);
+            av[2 * pair]     = f.x;
+            av[2 * pair + 1] = f.y;
+        }
+        h64_inplace<Values>(av, lane);
 #pragma unroll
-        for (int row = 0; row < Rows; ++row) {
-            const std::uint32_t word   = codes[row].words[pair >> 1];
-            const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-            const float2 weight        = decode_fp8_e4m3x2(packed);
-            accumulators[row][(2 * pair) & kChainMask] =
-                fmaf(weight.x, activation.x, accumulators[row][(2 * pair) & kChainMask]);
-            accumulators[row][(2 * pair + 1) & kChainMask] =
-                fmaf(weight.y, activation.y, accumulators[row][(2 * pair + 1) & kChainMask]);
+        for (int pair = 0; pair < Values / 2; ++pair) {
+#pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                const std::uint32_t word   = codes[row].words[pair >> 1];
+                const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
+                const float2 weight        = decode_s8x2(packed);
+                accumulators[row][(2 * pair) & kChainMask] =
+                    fmaf(weight.x, av[2 * pair], accumulators[row][(2 * pair) & kChainMask]);
+                accumulators[row][(2 * pair + 1) & kChainMask] =
+                    fmaf(weight.y, av[2 * pair + 1], accumulators[row][(2 * pair + 1) & kChainMask]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int pair = 0; pair < Values / 2; ++pair) {
+            const float2 activation = bf16x2_bits_to_float2(act_words[pair]);
+#pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                const std::uint32_t word   = codes[row].words[pair >> 1];
+                const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
+                const float2 weight        = Int8 ? decode_s8x2(packed) : decode_fp8_e4m3x2(packed);
+                accumulators[row][(2 * pair) & kChainMask] =
+                    fmaf(weight.x, activation.x, accumulators[row][(2 * pair) & kChainMask]);
+                accumulators[row][(2 * pair + 1) & kChainMask] =
+                    fmaf(weight.y, activation.y, accumulators[row][(2 * pair + 1) & kChainMask]);
+            }
         }
     }
 }
@@ -163,7 +194,7 @@ struct Fp8RowScale {
 };
 
 template <class Geometry, class Schedule, class Output, class RowPolicy = Fp8GemvIdentityRows,
-          bool PairRows = false>
+          bool PairRows = false, bool Int8 = false, bool H64 = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, Output output, RowPolicy row_policy = {}) {
@@ -243,7 +274,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
         const int value_begin =
             (k_slice * kSlicePhases + slice_phase) * kValuesPerPhase + lane * Schedule::kValuesPerLane;
-        accumulate_rows(early[slice_phase], activations + value_begin, accumulators);
+        accumulate_rows<Int8, H64>(early[slice_phase], activations + value_begin, accumulators, lane);
     }
 #pragma unroll Schedule::kPhaseUnroll
     for (int slice_phase = kPreload; slice_phase < kSlicePhases; ++slice_phase) {
@@ -251,7 +282,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             (k_slice * kSlicePhases + slice_phase) * kValuesPerPhase + lane * Schedule::kValuesPerLane;
         Pack row_codes[Schedule::kRowsPerWarp];
         load_phase(slice_phase, row_codes, false);
-        accumulate_rows(row_codes, activations + value_begin, accumulators);
+        accumulate_rows<Int8, H64>(row_codes, activations + value_begin, accumulators, lane);
     }
 
     // Butterfly reduction: every lane holds every row total; lane u finishes stored unit u.

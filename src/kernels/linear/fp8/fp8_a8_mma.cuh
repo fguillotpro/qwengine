@@ -135,9 +135,15 @@ __device__ __forceinline__ void mma_fp8_e4m3_f16acc(unsigned& d0, unsigned& d1,
                  : "+r"(d0), "+r"(d1)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+enum class Fp8MmaMode : std::uint8_t {
+    Fp8,
+    Int8Block64,
+    Int8Token,
+};
 
 template <class Geometry, class Schedule, bool FullTokens, class Output,
-          class RowPolicy = Fp8MmaIdentityRows, bool PairRows = false>
+          class RowPolicy = Fp8MmaIdentityRows, bool PairRows = false,
+          Fp8MmaMode Mode = Fp8MmaMode::Fp8>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_mma_kernel(
     const std::uint8_t* __restrict__ activation_codes, const float* __restrict__ activation_scales,
     const std::uint8_t* __restrict__ weight_codes, const __nv_bfloat16* __restrict__ weight_scales,
@@ -232,7 +238,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         cp_commit();
     }
 
-    float accumulators[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+    using AccT = std::conditional_t<Mode == Fp8MmaMode::Int8Token, int, float>;
+    AccT accumulators[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
     const int a_matrix                                              = lane >> 3;
     const int a_row_offset  = (lane & 7) + ((a_matrix & 1) << 3);
     const int a_column_byte = (a_matrix >> 1) * 16;
@@ -335,7 +342,97 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             if ((k_step & 1) == 1) flush_subblock();
         };
 
-        if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
+        if constexpr (Mode == Fp8MmaMode::Int8Token) {
+            unsigned a_fragments[2][Schedule::kMmaTokens][4];
+            unsigned b_fragments[2][Schedule::kMmaRows][2];
+            load_fragments(0, a_fragments[0], b_fragments[0]);
+#pragma unroll
+            for (int k_step = 0; k_step < Schedule::kMmaK; ++k_step) {
+                const int slot = k_step & 1;
+                if (k_step + 1 < Schedule::kMmaK) {
+                    load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
+                }
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+#pragma unroll
+                    for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                        mma_s8(accumulators[mma_token][mma_row][0],
+                               accumulators[mma_token][mma_row][1],
+                               accumulators[mma_token][mma_row][2],
+                               accumulators[mma_token][mma_row][3],
+                               a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
+                               a_fragments[slot][mma_token][2], a_fragments[slot][mma_token][3],
+                               b_fragments[slot][mma_row][0], b_fragments[slot][mma_row][1]);
+                    }
+                }
+            }
+        } else if constexpr (Mode == Fp8MmaMode::Int8Block64) {
+            static_assert((Schedule::kBlockK % 64) == 0);
+            constexpr int kSubBlocks = Schedule::kBlockK / 64;
+            const int acc_lane_row   = lane >> 2;
+            unsigned a_fragments[2][Schedule::kMmaTokens][4];
+            unsigned b_fragments[2][Schedule::kMmaRows][2];
+            load_fragments(0, a_fragments[0], b_fragments[0]);
+#pragma unroll
+            for (int sb = 0; sb < kSubBlocks; ++sb) {
+                const std::int64_t sb_off =
+                    static_cast<std::int64_t>(k_tile * kSubBlocks + sb) * tokens;
+                float sc0[Schedule::kMmaTokens];
+                float sc1[Schedule::kMmaTokens];
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                    const int tok0 = token_begin + warp_token * Schedule::kWarpTokens +
+                                     mma_token * 16 + acc_lane_row;
+                    const int tok1 = tok0 + 8;
+                    sc0[mma_token] = (FullTokens || tok0 < tokens)
+                                         ? activation_scales[sb_off + tok0]
+                                         : 0.0F;
+                    sc1[mma_token] = (FullTokens || tok1 < tokens)
+                                         ? activation_scales[sb_off + tok1]
+                                         : 0.0F;
+                }
+                int sub[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int k_step = sb * 2 + ks;
+                    const int slot   = k_step & 1;
+                    if (k_step + 1 < Schedule::kMmaK) {
+                        load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
+                    }
+#pragma unroll
+                    for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+#pragma unroll
+                        for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                            mma_s8(sub[mma_token][mma_row][0], sub[mma_token][mma_row][1],
+                                   sub[mma_token][mma_row][2], sub[mma_token][mma_row][3],
+                                   a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
+                                   a_fragments[slot][mma_token][2], a_fragments[slot][mma_token][3],
+                                   b_fragments[slot][mma_row][0], b_fragments[slot][mma_row][1]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                    const float s0 = sc0[mma_token];
+                    const float s1 = sc1[mma_token];
+#pragma unroll
+                    for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                        accumulators[mma_token][mma_row][0] =
+                            fmaf(__int2float_rn(sub[mma_token][mma_row][0]), s0,
+                                 accumulators[mma_token][mma_row][0]);
+                        accumulators[mma_token][mma_row][1] =
+                            fmaf(__int2float_rn(sub[mma_token][mma_row][1]), s0,
+                                 accumulators[mma_token][mma_row][1]);
+                        accumulators[mma_token][mma_row][2] =
+                            fmaf(__int2float_rn(sub[mma_token][mma_row][2]), s1,
+                                 accumulators[mma_token][mma_row][2]);
+                        accumulators[mma_token][mma_row][3] =
+                            fmaf(__int2float_rn(sub[mma_token][mma_row][3]), s1,
+                                 accumulators[mma_token][mma_row][3]);
+                    }
+                }
+            }
+        } else if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
             unsigned a_fragments[2][Schedule::kMmaTokens][4];
             unsigned b_fragments[2][Schedule::kMmaRows][2];
             load_fragments(0, a_fragments[0], b_fragments[0]);
@@ -373,16 +470,32 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         const int token0 =
             token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + accumulator_token;
         const int token1 = token0 + 8;
+        const float activation_scale0 =
+            (Mode == Fp8MmaMode::Int8Token)
+                ? ((FullTokens || token0 < tokens) ? activation_scales[token0] : 0.0F)
+                : 1.0F;
+        const float activation_scale1 =
+            (Mode == Fp8MmaMode::Int8Token)
+                ? ((FullTokens || token1 < tokens) ? activation_scales[token1] : 0.0F)
+                : 1.0F;
+        auto to_f32 = [](AccT v) -> float {
+            if constexpr (Mode == Fp8MmaMode::Int8Token) return __int2float_rn(v);
+            else return v;
+        };
 #pragma unroll
         for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
             const int local_row0  = warp_row * Schedule::kWarpRows + mma_row * 8 + accumulator_row;
             const int parent_row0 = row_policy.weight_row(row_begin, local_row0);
             const std::uint32_t scale_bits = load_vec<std::uint32_t>(weight_scales + parent_row0);
             const float2 weight_scale      = bf16x2_bits_to_float2(scale_bits);
-            const float value00 = accumulators[mma_token][mma_row][0] * weight_scale.x;
-            const float value01 = accumulators[mma_token][mma_row][1] * weight_scale.y;
-            const float value10 = accumulators[mma_token][mma_row][2] * weight_scale.x;
-            const float value11 = accumulators[mma_token][mma_row][3] * weight_scale.y;
+            const float value00 =
+                to_f32(accumulators[mma_token][mma_row][0]) * activation_scale0 * weight_scale.x;
+            const float value01 =
+                to_f32(accumulators[mma_token][mma_row][1]) * activation_scale0 * weight_scale.y;
+            const float value10 =
+                to_f32(accumulators[mma_token][mma_row][2]) * activation_scale1 * weight_scale.x;
+            const float value11 =
+                to_f32(accumulators[mma_token][mma_row][3]) * activation_scale1 * weight_scale.y;
             store_vec(shared_output + (token0 - token_begin) * output_stride + local_row0,
                       make_float2(value00, value01));
             store_vec(shared_output + (token1 - token_begin) * output_stride + local_row0,

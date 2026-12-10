@@ -86,7 +86,9 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
       best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
     }
   }
-  return best;
+  // Reserve 2 x 2 MiB disjoint tail slices for aux_stream / bg_stream (slice_linear_ws)
+  // so main-stream linear_bf16 retains its full >= 32 MiB cuBLASLt workspace for 17 <= T <= 64.
+  return best ? (align_up(best) + (std::size_t(4) << 20)) : 0;
 }
 
 Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* total) {

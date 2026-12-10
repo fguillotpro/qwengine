@@ -33,4 +33,13 @@ using Fp8A8SmallTokenK128Schedule =
 using Fp8A8Rows64Schedule =
     Fp8MmaSchedule<64, 64, 128, 2, 2, 2, 3, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
                    Fp8MmaRaster::TokenFast>;
+
+// Grouped L2-reuse schedules for large-T INT8 block-64 prefill GEMMs.
+using Fp8A8GroupedSchedule =
+    Fp8MmaSchedule<64, 128, 128, 2, 4, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                   Fp8MmaRaster::Grouped, 8>;
+
+using Fp8A8Rows64GroupedSchedule =
+    Fp8MmaSchedule<64, 64, 128, 2, 2, 2, 3, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                   Fp8MmaRaster::Grouped, 8>;
 } // namespace qwengine::kernels::detail
