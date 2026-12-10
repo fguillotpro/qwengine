@@ -398,7 +398,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             (force_embed_vram == 1) ||
             (force_embed_vram != 0 &&
              (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
-             (free_vram >= expect_bytes + (4ull << 30)));
+             (free_vram >= expect_bytes + options.embed_vram_reserve));
         if (can_vram) {
             w.embed_dev_ = DeviceBuffer(expect_bytes);
             auto* d_emb  = static_cast<std::uint8_t*>(w.embed_dev_.p);

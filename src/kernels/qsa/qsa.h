@@ -53,7 +53,7 @@ void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float
 //        v_scale FP16           [pages][2][64]        scale = fp16(absmax / 448) per (token, head)
 //      BF16 (validation option): k, v bf16 [pages][2][64][256]; k_scale = v_scale = nullptr.
 // ---------------------------------------------------------------------------------------------
-enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2 };
+enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2, K4V4 = 3 };
 
 struct QsaKvCache {
     QsaKvFormat format = QsaKvFormat::K8V4;

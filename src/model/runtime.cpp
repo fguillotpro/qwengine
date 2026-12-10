@@ -55,11 +55,18 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             const std::size_t n_ov = sf.overlay(ov);
             spdlog::info("runtime: overlaid {} tensors from QWENGINE_MTP_OVERRIDE={}", n_ov, ov);
         }
+        StateOptions est_sopt;
+        est_sopt.max_context = options_.max_context;
+        est_sopt.kv_format   = options_.kv;
+        est_sopt.has_mtp     = options_.mtp;
+        est_sopt.has_dflash  = has_dflash;
+        const std::uint64_t est_state_bytes = ModelState::device_bytes(est_sopt);
         WeightsOptions wopt;
-        wopt.dense_bf16       = options_.dense_bf16;
-        wopt.load_mtp_experts = options_.mtp;
-        wopt.read_threads     = options_.read_threads;
-        weights_              = ModelWeights::load(sf, stream_, wopt);
+        wopt.dense_bf16         = options_.dense_bf16;
+        wopt.load_mtp_experts   = options_.mtp;
+        wopt.read_threads       = options_.read_threads;
+        wopt.embed_vram_reserve = std::max<std::uint64_t>(4ull << 30, est_state_bytes + (2560ull << 20));
+        weights_                = ModelWeights::load(sf, stream_, wopt);
 
         if (has_dflash) {
             dflash_weights_ =
@@ -498,6 +505,7 @@ std::string ModelRuntime::summary() const {
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
+          : options_.kv == kernels::QsaKvFormat::K4V4 ? "k4v4"
                                                       : "bf16")
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
       << ", mtp " << (options_.mtp ? "on" : "off");

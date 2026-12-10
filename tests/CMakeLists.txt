@@ -52,3 +52,11 @@ target_link_libraries(test_draft_shape PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME draft_shape COMMAND test_draft_shape)
+
+add_executable(test_kv_k4v4 test_kv_k4v4.cu)
+qwengine_internal_includes(test_kv_k4v4)
+target_link_libraries(test_kv_k4v4 PRIVATE
+  qwengine_kernels_qsa
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME kv_k4v4 COMMAND test_kv_k4v4)

@@ -381,6 +381,14 @@ int main(int argc, char** argv) {
             else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
                 opt.loop_cd_omega = std::stof(argv[++i]);
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
+            else if (a == "--kv" && i + 1 < argc) {
+                std::string_view v = argv[++i];
+                if (v == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
+                else if (v == "k8v4") opt.kv = k::QsaKvFormat::K8V4;
+                else if (v == "k4v4") opt.kv = k::QsaKvFormat::K4V4;
+                else if (v == "bf16") opt.kv = k::QsaKvFormat::BF16;
+                else throw std::invalid_argument("unknown --kv: " + std::string(v));
+            }
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
             else throw std::invalid_argument("unknown arg: " + std::string(a));
