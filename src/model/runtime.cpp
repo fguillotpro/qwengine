@@ -129,10 +129,6 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
-        const int32_t eos =
-            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-        ple_store_ = std::make_unique<io::PleStore>(sf, eos);
-
         StateOptions sopt;
         sopt.max_context     = options_.max_context;
         sopt.kv_format       = options_.kv;
@@ -157,8 +153,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         cublas_ = std::make_unique<kernels::CublasLtContext>();
 
         // Keep the 19.07 GiB PLE table directly in VRAM on 48-96+ GB GPUs (zero page faults,
-        // zero host gather, zero PCIe traffic). On 32 GB GPUs, stay on mmap + parallel gather +
-        // background sequential page-cache pre-warming.
+        // zero host gather, zero PCIe traffic). Decide VRAM placement before opening PleStore so
+        // QWENGINE_PLE_INT4=1 does not build and immediately discard a 10.73 GiB host table.
         int force_ple_vram = -1;
         if (const char* env = std::getenv("QWENGINE_PLE_VRAM")) {
             if (std::strcmp(env, "0") == 0) force_ple_vram = 0;
@@ -166,6 +162,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
         std::size_t free_vram = 0, total_vram = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        constexpr std::uint64_t kPleEstBytes = 20ULL << 30;
+        const bool likely_ple_vram =
+            (force_ple_vram == 1) ||
+            (force_ple_vram != 0 && free_vram >= kPleEstBytes + (2ULL << 30));
+
+        const int32_t eos =
+            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+        ple_store_ = std::make_unique<io::PleStore>(sf, eos, /*allow_int4=*/!likely_ple_vram);
+
         const std::uint64_t ple_total_bytes = ple_store_->table_bytes();
         const bool load_ple_vram =
             (force_ple_vram == 1) ||
@@ -214,7 +219,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          double(ple_total_bytes) / double(1ULL << 30), ple_secs);
         } else {
             const std::size_t ple_bytes =
-                std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
+                std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_ = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm();
         }
@@ -236,6 +241,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();
     ctx.ple_weight_scale = ple_store_->weight_scale();
+    ctx.ple_int4         = !ple_in_vram() && ple_store_->is_int4();
     ctx.ple_device_table = ple_device_table_;
     ctx.dense_bf16       = options_.dense_bf16;
     ctx.fp8_path         = options_.fp8_path;
@@ -500,8 +506,9 @@ std::string ModelRuntime::summary() const {
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
-      << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
-      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << "PLE " << (ple_in_vram() ? "vram " : (ple_store_->is_int4() ? "int4 " : "mmap "))
+      << double(ple_in_vram() ? ple_store_->table_bytes() : ple_store_->host_bytes()) / kGiB
+      << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"

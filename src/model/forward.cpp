@@ -155,6 +155,8 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
     if (ctx_.ple_device_table.data != nullptr) {
         k::ple_gather_dequant(ctx_.ple_device_table, io.tokens, io.T, io.ple_history_dev,
                               io.ple_prev1, io.ple_prev2, ws.E, s);
+    } else if (ctx_.ple_int4) {
+        k::ple_dequant_int4(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
     } else {
         k::ple_dequant(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
     }

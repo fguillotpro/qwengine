@@ -115,6 +115,9 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                     if (fwd.context().ple_device_table.data != nullptr) {
                         k::ple_gather_dequant(fwd.context().ple_device_table, io.tokens, T, nullptr,
                                               io.ple_prev1, io.ple_prev2, ws.E, s);
+                    } else if (fwd.context().ple_int4) {
+                        k::ple_dequant_int4(rt.ple_staging_device(), T,
+                                            rt.ple_store().weight_scale(), ws.E, s);
                     } else {
                         k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
                     }

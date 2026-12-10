@@ -27,6 +27,10 @@ namespace qwengine::kernels {
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
                  cudaStream_t stream);
 
+// Dequantizes 72-byte INT4-mid group-16 PLE rows [T][16][72] (1152 B/token) into BF16 E [T][2048].
+void ple_dequant_int4(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
+                      cudaStream_t stream);
+
 // Device-resident contiguous FP8-E4M3 PLE table ([total_rows][128]) + hash parameters.
 struct PleDeviceTable {
     const std::uint8_t* data       = nullptr;
