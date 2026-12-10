@@ -11,7 +11,7 @@
 #include <string>
 #include <utility>
 
-#include <sys/mman.h>
+#include "core/sysio.h"
 
 namespace qwengine {
 namespace {
@@ -25,23 +25,14 @@ std::size_t align_huge(std::size_t bytes) {
 HostRegion::HostRegion(std::size_t bytes) {
     if (bytes == 0) { throw std::invalid_argument("HostRegion size must be nonzero"); }
     const std::size_t size = align_huge(bytes);
-    // Over-map by one huge page so the region can start on a 2 MiB boundary, then trim.
-    const std::size_t span = size + kHugePageBytes;
-    void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                       -1, 0);
-    if (raw == MAP_FAILED) {
-        throw std::runtime_error("HostRegion: mmap of " + std::to_string(span) +
-                                 " bytes failed: " + std::strerror(errno));
+    // A 2 MiB-aligned anonymous region (sys::alloc_aligned_region over-maps and trims on POSIX).
+    try {
+        data_ = static_cast<std::byte*>(sys::alloc_aligned_region(size, kHugePageBytes));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("HostRegion: ") + e.what());
     }
-    const auto base    = reinterpret_cast<std::uintptr_t>(raw);
-    const auto aligned = (base + kHugePageBytes - 1) & ~(std::uintptr_t(kHugePageBytes) - 1);
-    const std::size_t head = aligned - base;
-    const std::size_t tail = span - head - size;
-    if (head) { ::munmap(raw, head); }
-    if (tail) { ::munmap(reinterpret_cast<void*>(aligned + size), tail); }
-    data_ = reinterpret_cast<std::byte*>(aligned);
     size_ = size;
-    if (::madvise(data_, size_, MADV_HUGEPAGE) != 0) {
+    if (!sys::advise_hugepage(data_, size_)) {
         spdlog::warn("HostRegion: madvise(MADV_HUGEPAGE) failed: {}", std::strerror(errno));
     }
 }
@@ -105,7 +96,7 @@ void HostRegion::unregister() noexcept {
 
 void HostRegion::release() noexcept {
     unregister();
-    if (data_) { ::munmap(data_, size_); }
+    if (data_) { sys::free_aligned_region(data_, size_); }
     data_ = nullptr;
     size_ = 0;
 }
@@ -159,16 +150,6 @@ void MappedHostBuffer::release() noexcept {
     size_   = 0;
 }
 
-std::uint64_t mem_available_bytes() {
-    std::ifstream in("/proc/meminfo");
-    std::string key;
-    std::uint64_t value = 0;
-    std::string unit;
-    while (in >> key >> value) {
-        std::getline(in, unit);
-        if (key == "MemAvailable:") { return value * 1024; }
-    }
-    return 0;
-}
+std::uint64_t mem_available_bytes() { return sys::mem_available_bytes(); }
 
 } // namespace qwengine

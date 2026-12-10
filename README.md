@@ -166,6 +166,27 @@ cmake --build build -j && ctest --preset dev --output-on-failure
 </details>
 
 <details>
+<summary><strong>Native Windows Build (no WSL / Docker)</strong></summary>
+
+Requires an RTX 3090 / 4090 / 50-series GPU (`sm_86`, `sm_89`, or `sm_120a`) with a current driver, Python 3.10+, and **Visual Studio 2022 Build Tools** (*Desktop development with C++*). The CUDA 13.4 toolkit comes from NVIDIA's pip wheels pinned in `runtime-manifest.json` into a private `.toolchain\` folder; nothing is installed system-wide.
+
+```bat
+:: one time: private CUDA toolkit + CMake/Ninja + cuBLAS import libraries
+powershell -ExecutionPolicy Bypass -File scripts\windows\setup-toolchain.ps1
+
+:: build (auto-detects GPU arch via nvidia-smi, or pass e.g. 86 / 89 / 120a)
+scripts\windows\build.bat
+
+:: serve (download the checkpoint with scripts\download_model.py or huggingface-cli first)
+build\apps\qwengine-serve.exe --model-dir C:\models\Qwen4-35B-A3B-NVFP4-Abliterated ^
+  --dflash-dir C:\models\Qwen4-35B-A3B-NVFP4-Abliterated\dflash2 --ctx 262144 --port 8004
+```
+
+File I/O uses Win32 (`ReadFile` positional reads, `CreateFileMapping` for the PLE table, `VirtualAlloc` for host regions) behind `src/core/sysio.h`; Linux behaviour is unchanged.
+
+</details>
+
+<details>
 <summary><strong>Direct CLI, Server, Loop & Benchmark Flags</strong></summary>
 
 ```bash
@@ -176,7 +197,9 @@ cmake --build build -j && ctest --preset dev --output-on-failure
   --reasoning-effort low --max-new 512 --stats \
   --prompt "Explain how Gated DeltaNet differs from softmax attention."
 
-# OpenAI-compatible HTTP server (GET /health, GET /v1/models, POST /v1/chat/completions)
+# HTTP server: OpenAI (GET /health, GET /v1/models, POST /v1/chat/completions) and
+# Anthropic Messages (POST /v1/messages, POST /v1/messages/count_tokens; usable as
+# ANTHROPIC_BASE_URL for Claude Code and other Anthropic-protocol clients)
 ./build/apps/qwengine-serve \
   --model-dir /path/to/qwen4-nvfp4 \
   --dflash-dir /path/to/qwen4-dflash2 \

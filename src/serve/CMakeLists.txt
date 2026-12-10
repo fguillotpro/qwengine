@@ -2,6 +2,7 @@
 # qwengine_serve_protocol: engine-independent OpenAI wire handling, option parsing, transport and
 # app helpers (tests and the apps link it).
 add_library(qwengine_serve_protocol STATIC
+  anthropic_messages.cpp
   cli_common.cpp
   serve_options.cpp
   request_validation.cpp
@@ -25,6 +26,7 @@ if(TARGET qwengine_engine)
     generation_service.cpp
     http_server.cpp
     openai_chat_http.cpp
+    anthropic_messages_http.cpp
   )
   qwengine_internal_includes(qwengine_serve)
   target_link_libraries(qwengine_serve PUBLIC qwengine_serve_protocol qwengine_engine)
