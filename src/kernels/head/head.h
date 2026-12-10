@@ -57,6 +57,12 @@ struct SamplingConfig {
     float frequency_penalty    = 0.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr;
+    // drafter proposal shaping per draft slot (0 = first draft). The block drafters
+    // sample slot j from softmax(score / (temperature * draft_temp_scale[j])) cut to the shortest
+    // highest-probability set reaching draft_cut[j], and record that distribution for verification
+    // (so outputs stay exact). Defaults (1, 1) keep the unshaped proposal.
+    float draft_temp_scale[8]  = {1, 1, 1, 1, 1, 1, 1, 1};
+    float draft_cut[8]         = {1, 1, 1, 1, 1, 1, 1, 1};
 };
 
 // Workspace for sample() over at most `max_columns` (<= 16) columns.

@@ -146,12 +146,13 @@ void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
 //   - Greedy (`config->temperature <= 0`): argmax per slot, `dists_out[i].n = 0`.
 //   - Sampled (`config->temperature > 0`): softmax(score / temperature), draws with counter RNG,
 //     and populates `dists_out[i]` (`n = 16`, sorted/exact ids & probs) for exact target verification.
+//     Slot i uses config->draft_temp_scale / draft_cut[slot_base + i].
 void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_ids,
                               const float* g_proj, const __nv_bfloat16* pred_cb,
                               const __nv_bfloat16* succ_cb, const std::int32_t* anchor_dev,
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream);
+                              cudaStream_t stream, std::int32_t slot_base = 0);
 
 }  // namespace qwengine::kernels

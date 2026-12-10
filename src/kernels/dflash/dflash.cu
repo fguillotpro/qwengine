@@ -889,7 +889,8 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
     const __nv_bfloat16* __restrict__ succ_cb, const std::int32_t* __restrict__ anchor_dev,
     const std::int32_t* __restrict__ frontier_dev, const std::uint32_t* __restrict__ seq_dev,
     const SamplingConfig* __restrict__ cfg_ptr, std::int32_t slots,
-    std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out) {
+    std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out,
+    std::int32_t slot_base) {
     const int r = static_cast<int>(threadIdx.x);  // 0..255 (full selector rank = 256)
 
     __shared__ float warp_smem[8];
@@ -940,36 +941,18 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
                 }
                 if (dists_out) dists_out[i].n = 0;
             } else {
-                float max_s = scores[0];
-                for (int c = 1; c < kDflashSelectorTopK; ++c) {
-                    if (scores[c] > max_s) max_s = scores[c];
-                }
-                const float inv_t = 1.0f / cfg.temperature;
+                const int slot = min(slot_base + i, 7);
                 float probs[kDflashSelectorTopK];
-                float z = 0.0f;
-                for (int c = 0; c < kDflashSelectorTopK; ++c) {
-                    probs[c] = expf((scores[c] - max_s) * inv_t);
-                    z += probs[c];
-                }
-                const float inv_z = 1.0f / z;
-                for (int c = 0; c < kDflashSelectorTopK; ++c) probs[c] *= inv_z;
-
+                const float u =
+                    sampling_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
+                best = draft_shaped_sample<kDflashSelectorTopK>(
+                    scores, cfg.temperature, cfg.draft_temp_scale[slot], cfg.draft_cut[slot], u,
+                    probs);
                 if (dists_out) {
                     dists_out[i].n = kDflashSelectorTopK;
                     for (int c = 0; c < kDflashSelectorTopK; ++c) {
                         dists_out[i].ids[c]   = s_cids[c];
                         dists_out[i].probs[c] = probs[c];
-                    }
-                }
-                const float u =
-                    sampling_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
-                float cdf = 0.0f;
-                best      = kDflashSelectorTopK - 1;
-                for (int c = 0; c < kDflashSelectorTopK; ++c) {
-                    cdf += probs[c];
-                    if (u < cdf) {
-                        best = c;
-                        break;
                     }
                 }
             }
@@ -1115,10 +1098,10 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, std::int32_t slot_base) {
     dflash_select_candidates_kernel<<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
-        slots, drafts_out, dists_out);
+        slots, drafts_out, dists_out, slot_base);
     CUDA_CHECK(cudaGetLastError());
 }
 
