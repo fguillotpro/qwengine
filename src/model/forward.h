@@ -146,6 +146,7 @@ private:
                           cudaStream_t s);
 
     cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
+    cudaStream_t fork_aux_stream(cudaStream_t s);
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;

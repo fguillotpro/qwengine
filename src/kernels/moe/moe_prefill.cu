@@ -547,7 +547,8 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
 
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
-                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream) {
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
+                 cudaEvent_t y_shared_ready) {
     if (T <= 0) return;
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
@@ -586,6 +587,9 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
         launch_wgemm<Mode::Down, kInter, 128>(dn_args, (kHidden / TN) * max_tiles, stream);
     }
 
+    if (y_shared_ready != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, y_shared_ready, 0));
+    }
     prefill_combine_gr_kernel<<<T, kHidden / 4, 0, stream>>>(
         reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X);
     CUDA_CHECK(cudaGetLastError());

@@ -70,11 +70,16 @@ void Forward::join_background(cudaStream_t s) {
     bg_pending_ = false;
 }
 
-cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
-    if (!aux_fork_ || io.pass == Pass::Prefill) return nullptr;
+cudaStream_t Forward::fork_aux_stream(cudaStream_t s) {
+    if (!aux_fork_ || !ctx_.aux_stream || ctx_.aux_stream == s) return nullptr;
     check(cudaEventRecord(aux_fork_, s), "aux fork");
     check(cudaStreamWaitEvent(ctx_.aux_stream, aux_fork_, 0), "aux fork wait");
     return ctx_.aux_stream;
+}
+
+cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
+    if (io.pass == Pass::Prefill) return nullptr;
+    return fork_aux_stream(s);
 }
 
 void Forward::join_aux(cudaStream_t s) {
@@ -298,15 +303,28 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
     }
     dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
     if (io.pass == Pass::Prefill) {
-        dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), s);
+        // Overlap shared-expert dense GEMMs on aux_stream with routed MoE prefill
+        // (topk + route + NVFP4 Up/Down); moe_prefill does not touch ws.linear_ws,
+        // and joins aux_join_ immediately before prefill_combine_gr_kernel reads ws.y_shared.
+        const bool overlap_shared =
+            aux_fork_ != nullptr && ctx_.aux_stream != nullptr && ctx_.aux_stream != s &&
+            !proj_in_hook_ && T > 64;
+        const cudaStream_t shared_s = overlap_shared ? fork_aux_stream(s) : s;
+        dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared_s);
         if (proj_in_hook_ && !mtp) {
             check(cudaStreamSynchronize(s), "proj_in_hook shared");
             proj_in_hook_(l, 1, ws.shared_h, dims::kSharedInter, T);
         }
         dense(ws.shared_h, T, w.shared_down,
-              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows), s);
+              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows),
+              shared_s);
+        cudaEvent_t y_shared_ready = nullptr;
+        if (overlap_shared && shared_s != s) {
+            check(cudaEventRecord(aux_join_, shared_s), "prefill shared ready");
+            y_shared_ready = aux_join_;
+        }
         k::moe_prefill(ws.mix, ws.router, dims::kRouterRows, T, exp, ws.y_shared, ws.inj, target_X,
-                       ws.moe_prefill, s);
+                       ws.moe_prefill, s, y_shared_ready);
     } else {
         const cudaStream_t aux    = fork_aux(io, s);
         const cudaStream_t shared = aux ? aux : s;
