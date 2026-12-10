@@ -107,8 +107,19 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.mix = c.take<__nv_bfloat16>(T * dims::kHidden);
   w.emb = c.take<__nv_bfloat16>(T * dims::kHidden);
 
-  // GDN and QSA scratch share one region.
-  const std::size_t mixer_base = c.off;
+  // Mutually exclusive phase scratch (PLE, GDN, QSA, MoE prefill, Loop) share one region.
+  // c_record stays outside because ple_fold reads it on bg_stream at the end of a Verify step.
+  const std::size_t phase_base = c.off;
+  // Phase 1: PLE
+  w.E = c.take<__nv_bfloat16>(T * dims::kHidden);
+  w.K = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
+  w.V = c.take<__nv_bfloat16>(T * dims::kHidden);
+  w.ple_ws_bytes = kernels::ple_mix_workspace_bytes(o.max_tokens);
+  w.ple_ws = w.ple_ws_bytes ? c.bytes(w.ple_ws_bytes) : nullptr;
+  const std::size_t ple_end = c.off;
+
+  // Phase 2: GDN
+  c.off = phase_base;
   w.qkvz = c.take<__nv_bfloat16>(T * dims::kGdnQkvzRows);
   w.ab = c.take<float>(T * 2 * dims::kGdnValueHeads);
   w.conv_out = c.take<__nv_bfloat16>(T * dims::kGdnConvChannels);
@@ -116,8 +127,12 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.beta = c.take<float>(T * dims::kGdnValueHeads);
   w.core = c.take<__nv_bfloat16>(T * dims::kGdnValueDim);
   w.normed = c.take<__nv_bfloat16>(T * dims::kGdnValueDim);
+  w.gdn_ws_bytes = kernels::gdn_prefill_workspace_bytes(o.max_tokens);
+  w.gdn_ws = w.gdn_ws_bytes ? c.bytes(w.gdn_ws_bytes) : nullptr;
   const std::size_t gdn_end = c.off;
-  c.off = mixer_base;
+
+  // Phase 3: QSA (indexer_score_topk finishes before qsa_attention starts, so score_ws and attn_ws overlay too)
+  c.off = phase_base;
   w.qkv = c.take<__nv_bfloat16>(T * dims::kQsaQkvRows);
   w.q = c.take<__nv_bfloat16>(T * dims::kQsaAttnOut);
   w.k = c.take<__nv_bfloat16>(T * dims::kQsaKvHeads * dims::kQsaHeadDim);
@@ -126,14 +141,31 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.selected = c.take<int32_t>(T * dims::kIndexerTopBlocks);
   w.counts = c.take<int32_t>(T);
   w.attn = c.take<__nv_bfloat16>(T * dims::kQsaAttnOut);
-  const std::size_t qsa_end = c.off;
+  const std::size_t qsa_ws_base = c.off;
+  w.score_ws_bytes = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
+  w.score_ws = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
+  const std::size_t qsa_score_end = c.off;
+  c.off = qsa_ws_base;
+  w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
+  w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
+  const std::size_t qsa_end = std::max(qsa_score_end, c.off);
+
+  // Phase 4: MoE prefill
+  c.off = phase_base;
+  {
+    void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));
+    if (base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens);
+  }
+  const std::size_t moe_end = c.off;
+
+  // Phase 5: Loop (if enabled)
   if (o.has_loop) {
-    c.off = mixer_base;
+    c.off = phase_base;
     w.loop_cat = c.take<__nv_bfloat16>(T * 2 * dims::kStreamHidden);
     w.loop_mid = c.take<__nv_bfloat16>(T * std::size_t(std::max<int32_t>(16, o.loop_rank)));
     w.loop_delta = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
   }
-  c.off = std::max({c.off, gdn_end, qsa_end});
+  c.off = std::max({c.off, ple_end, gdn_end, qsa_end, moe_end});
 
   w.router = c.take<float>(T * dims::kRouterRows);
   w.shared_h = c.take<__nv_bfloat16>(T * dims::kSharedInter);
@@ -142,14 +174,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     void* p = c.bytes(kernels::moe_decode_workspace_bytes());
     if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
   }
-  {
-    void* p = c.bytes(kernels::moe_prefill_workspace_bytes(o.max_tokens));
-    if (base) w.moe_prefill = kernels::make_moe_prefill_workspace(p, o.max_tokens);
-  }
 
-  w.E = c.take<__nv_bfloat16>(T * dims::kHidden);
-  w.K = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
-  w.V = c.take<__nv_bfloat16>(T * dims::kHidden);
   w.c_record = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
 
   w.X_mtp = c.take<float>(T * dims::kStreamHidden);
@@ -202,14 +227,6 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
 
   w.linear_ws_bytes = linear_ws_bytes(o);
   w.linear_ws = w.linear_ws_bytes ? c.bytes(w.linear_ws_bytes) : nullptr;
-  w.gdn_ws_bytes = kernels::gdn_prefill_workspace_bytes(o.max_tokens);
-  w.gdn_ws = w.gdn_ws_bytes ? c.bytes(w.gdn_ws_bytes) : nullptr;
-  w.ple_ws_bytes = kernels::ple_mix_workspace_bytes(o.max_tokens);
-  w.ple_ws = w.ple_ws_bytes ? c.bytes(w.ple_ws_bytes) : nullptr;
-  w.score_ws_bytes = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
-  w.score_ws = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
-  w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
-  w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
   w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
   w.sample_ws = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;
   w.accept_ws_bytes = kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxStepTokens - 1);

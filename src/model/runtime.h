@@ -58,6 +58,9 @@ struct PrefillHooks {
     std::function<void(int32_t pos0, int32_t rows, const float* logits)> on_logits;
     // Called after every completed chunk with the new position (e.g. to take session snapshots).
     std::function<void(int32_t position)> after_chunk;
+    // Earliest position at which `after_chunk` may snapshot the state (allows skipping overwritten
+    // SWA drafter KV ring writes on earlier prefill chunks). Default 0 preserves full history.
+    int32_t min_snapshot_position = 0;
     // Optional early stop layer (inclusive, e.g. 11 to capture post-Prelude loop anchors without
     // running layers 12..39, logits, MTP, or DFlash2). -1 disables early stop.
     int32_t stop_after_layer = -1;
@@ -129,7 +132,7 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks);
+                       const PrefillHooks* hooks, bool skip_swa = false);
 
     RuntimeOptions options_;
     ModelConfig config_;

@@ -337,6 +337,12 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         throw std::length_error("prompt exceeds the context capacity");
     }
     note_dflash_tokens(tokens);
+    const int32_t total_end = position_ + int32_t(tokens.size());
+    constexpr int32_t kSwaKeepRing = 2048;
+    const int32_t swa_keep_from =
+        (hooks && hooks->after_chunk)
+            ? std::min(total_end, hooks->min_snapshot_position) - kSwaKeepRing
+            : total_end - kSwaKeepRing;
     std::size_t done = 0;
     while (done < tokens.size()) {
         int32_t T =
@@ -346,13 +352,14 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks);
+        const bool skip_swa = (position_ + T) <= swa_keep_from;
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa);
         done += std::size_t(T);
     }
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+                                 const PrefillHooks* hooks, bool skip_swa) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
@@ -424,7 +431,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                 forward_->mtp_layer_prefill(w.X, mio, stream_);
             }
         }
-        if (dflash_weights_.loaded()) {
+        if (dflash_weights_.loaded() && !skip_swa) {
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
     }

@@ -570,8 +570,18 @@ void Engine::Impl::process(RequestState& rq) {
         // Prefill.
         const auto t_prefill = Clock::now();
         model::PrefillHooks hooks;
+        // SessionStore is an LRU ring of `slots` entries, so earlier 4096-token snapshots during a
+        // long prefill are guaranteed to be evicted before prefill finishes. Only taking the tail
+        // `slots` boundaries yields the identical final snapshot set while avoiding dozens/hundreds
+        // of wasted PCIe D2H copies and GPU stalls (and allowing SWA ring writes to skip earlier chunks).
+        const std::int32_t snap_slots = static_cast<std::int32_t>(sessions_->slots());
+        const std::int32_t min_snap_pos =
+            snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval)
+                           : n;
+        hooks.min_snapshot_position = min_snap_pos;
         hooks.after_chunk = [&](std::int32_t position) {
-            if (position < n && position % engine::kSnapshotInterval == 0) {
+            if (position < n && position >= min_snap_pos &&
+                position % engine::kSnapshotInterval == 0) {
                 sessions_->take(*rt_);
             }
             push_progress(position);
