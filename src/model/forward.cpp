@@ -185,16 +185,30 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, aux);
     }
     dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
-    if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
     switch (io.pass) {
-    case Pass::Prefill:
+    case Pass::Prefill: {
+        // Overlap w.ab + gdn_gating on aux_stream with gdn_conv_prefill on main stream;
+        // gdn_conv_prefill does not touch ws.linear_ws, ws.ab, ws.g, or ws.beta.
+        const cudaStream_t pf_aux = (T > 64) ? fork_aux_stream(s) : nullptr;
+        if (pf_aux) {
+            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), pf_aux);
+            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, pf_aux);
+        } else {
+            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+        }
         k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass),
                             st.gdn_conv(gi, loop_pass), ws.conv_out, T, s);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        if (pf_aux) {
+            join_aux(s);
+        } else {
+            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        }
         k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, loop_pass),
                        st.gdn_recurrent(gi, loop_pass), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
         break;
+    }
     case Pass::Decode:
+        if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
         k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            ws.conv_out, s);
         if (aux) join_aux(s);
@@ -203,6 +217,7 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
                                 st.gdn_control(), ws.core, s);
         break;
     case Pass::Verify:
+        if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
         k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            st.gdn_records(loop_pass), T, ws.conv_out, s);
         if (aux) join_aux(s);
@@ -251,10 +266,22 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
                               ws.score_ws_bytes, ws.selected, ws.counts, aux);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
-    if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    const cudaStream_t pf_aux =
+        (!aux && io.pass == Pass::Prefill && T > 64) ? fork_aux_stream(s) : nullptr;
+    if (pf_aux) {
+        // Overlap indexer branch (idx_qk + prepare + score_topk) on aux_stream with
+        // qsa_qk_norm_rope_kv_append on main stream; buffers and ws.linear_ws are disjoint.
+        dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), pf_aux);
+        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                           st.block_keys, ws.q_idx, pf_aux);
+        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                              ws.score_ws_bytes, ws.selected, ws.counts, pf_aux);
+    } else if (!aux) {
+        dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    }
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
                                   ws.k, s);
-    if (aux) {
+    if (aux || pf_aux) {
         join_aux(s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
