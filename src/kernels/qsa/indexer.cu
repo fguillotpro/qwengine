@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
 
@@ -330,34 +331,157 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Fast decode score (T <= 8): 8 warps/CTA split the 64 blocks of each tile (8 blocks per warp),
+// keeping 100% of warps active for T = 1..8 (vs 50-75% idle in the 16-token prefill kernel).
+// Bit-exact to indexer_score_kernel (same MMA, ReLU, head sum, and sqrt(128) division).
+// ---------------------------------------------------------------------------------------------
+constexpr int kDecodeScoreWarps = 8;
+
+__device__ __forceinline__ void score_load_tile_8w(__nv_bfloat16* tile,
+                                                   const __nv_bfloat16* __restrict__ block_keys,
+                                                   int tile_begin, int valid_blocks, int thread) {
+    constexpr int kChunks = kScoreTileBlocks * qsa::kIdxDim / 8;  // 1024 16-byte chunks
+#pragma unroll
+    for (int i = 0; i < kChunks / (kDecodeScoreWarps * 32); ++i) {
+        const int chunk = thread + i * (kDecodeScoreWarps * 32);
+        const int row   = chunk / (qsa::kIdxDim / 8);
+        const int col   = (chunk % (qsa::kIdxDim / 8)) * 8;
+        const int block = tile_begin + row;
+        const bool ok   = block < valid_blocks;
+        const __nv_bfloat16* src =
+            block_keys + static_cast<std::int64_t>(ok ? block : 0) * qsa::kIdxDim + col;
+        cp_async_zfill<16, Cache::cg>(tile + row * kScoreStride + col, src, ok ? 16 : 0);
+    }
+}
+
+template <int kM16Tiles>
+__global__ __launch_bounds__(kDecodeScoreWarps * 32) void indexer_score_decode_kernel(
+    const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
+    const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
+    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
+    __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
+    pdl_trigger();
+    pdl_wait();
+    q_idx            = pdl_coherent(q_idx);
+    block_keys       = pdl_coherent(block_keys);
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp   = thread >> 5;
+    const int lane   = thread & 31;
+
+    const int nb_max = min(max_blocks, (positions[tokens - 1] + 1) / qsa::kBlock);
+    if (nb_max <= qsa::kTopBlocks) return;
+    const int tile_first = static_cast<int>(blockIdx.x) * tiles_per_cta;
+    const int tile_last =
+        min(tile_first + tiles_per_cta, (nb_max + kScoreTileBlocks - 1) / kScoreTileBlocks);
+    if (tile_first >= tile_last) return;
+
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    unsigned a[kM16Tiles][8][4];
+#pragma unroll
+    for (int m = 0; m < kM16Tiles; ++m) {
+        const int row0 = m * 16 + g;
+        const int row1 = row0 + 8;
+        const bool ok0 = row0 < tokens * qsa::kIdxHeads;
+        const bool ok1 = row1 < tokens * qsa::kIdxHeads;
+        const auto* q0 = reinterpret_cast<const unsigned*>(
+            q_idx + static_cast<std::int64_t>(ok0 ? row0 : 0) * qsa::kIdxDim);
+        const auto* q1 = reinterpret_cast<const unsigned*>(
+            q_idx + static_cast<std::int64_t>(ok1 ? row1 : 0) * qsa::kIdxDim);
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int col = ks * 8 + c;
+            a[m][ks][0]   = ok0 ? q0[col] : 0u;
+            a[m][ks][1]   = ok1 ? q1[col] : 0u;
+            a[m][ks][2]   = ok0 ? q0[col + 4] : 0u;
+            a[m][ks][3]   = ok1 ? q1[col + 4] : 0u;
+        }
+    }
+
+    score_load_tile_8w(tiles[0], block_keys, tile_first * kScoreTileBlocks, nb_max, thread);
+    cp_commit();
+    const int key_row = warp * 8 + (lane & 7);
+    const int b_col0  = (lane >> 3) * 8;
+    for (int tile = tile_first; tile < tile_last; ++tile) {
+        const int stage = (tile - tile_first) & 1;
+        if (tile + 1 < tile_last) {
+            score_load_tile_8w(tiles[stage ^ 1], block_keys, (tile + 1) * kScoreTileBlocks, nb_max,
+                               thread);
+        }
+        cp_commit();
+        cp_wait<1>();
+        __syncthreads();
+        const __nv_bfloat16* t = tiles[stage];
+        float acc[kM16Tiles][4] = {};
+#pragma unroll
+        for (int ks = 0; ks < 8; ks += 2) {
+            unsigned b0, b1, b2, b3;
+            ldmatrix_x4(b0, b1, b2, b3, smem_addr(t + key_row * kScoreStride + ks * 16 + b_col0));
+#pragma unroll
+            for (int m = 0; m < kM16Tiles; ++m) {
+                mma_bf16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks][0], a[m][ks][1],
+                         a[m][ks][2], a[m][ks][3], b0, b1);
+                mma_bf16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks + 1][0],
+                         a[m][ks + 1][1], a[m][ks + 1][2], a[m][ks + 1][3], b2, b3);
+            }
+        }
+        const int block = tile * kScoreTileBlocks + warp * 8 + 2 * c;
+        const bool in_b = block < nb_max;
+        const bool two  = block + 1 < nb_max;
+#pragma unroll
+        for (int m = 0; m < kM16Tiles; ++m) {
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = fmaxf(acc[m][i], 0.0f);
+                v[i] += __shfl_xor_sync(kFullWarpMask, v[i], 4);
+                v[i] += __shfl_xor_sync(kFullWarpMask, v[i], 8);
+            }
+            if ((lane & 12) == 0 && in_b) {
+                const int t0 = m * 4 + (lane >> 4);
+                const int t1 = t0 + 2;
+                if (t0 < tokens) {
+                    float* dst = scores + static_cast<std::int64_t>(t0) * ld + block;
+                    if (two) store_vec(dst, make_float2(v[0], v[1])); else dst[0] = v[0];
+                }
+                if (t1 < tokens) {
+                    float* dst = scores + static_cast<std::int64_t>(t1) * ld + block;
+                    if (two) store_vec(dst, make_float2(v[2], v[3])); else dst[0] = v[2];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Select: one CTA per query; exact top-512 of the (score, -block id) keys, emitted ascending.
 // A single CTA walking ~25K scores several times is instruction bound, so the common path touches
 // every score once: 512 evenly spaced samples give a conservative threshold t (the r-th largest
 // sample, r sized so ~2x512 scores are expected at or above it), one pass compacts the scores >= t
-// into shared memory, and the exact radix select, tie-break and ordering run on those candidates.
-// Whenever at least 512 scores are >= t the top 512 are all candidates, so the result is exact;
-// if fewer than 512 land there, a warp's 256-slot segment overflows, or nb > 81920 (contexts above
-// 320K), the CTA falls back to a radix select over all scores with an order-preserving emission.
+// into one shared candidate list (each warp reserves its slots with one shared atomic per step, so
+// candidates land in arbitrary order and nothing below depends on it), and the exact radix select,
+// tie-break and ascending emission run on those candidates. Whenever at least 512 scores are >= t
+// the top 512 are all candidates, so the result is exact. Emission walks the block ids in windows
+// of 65536 (one shared bitmap each). If fewer than 512 or more than 4096 scores are >= t, the CTA
+// falls back to a radix select over all scores with an order-preserving emission.
 // ---------------------------------------------------------------------------------------------
 constexpr int kSelectThreads = 512;
 constexpr int kSelectWarps   = kSelectThreads / 32;
 constexpr int kCandidates    = 4096;
 constexpr int kSelectBatch   = 8;  // independent loads in flight per thread
 
-constexpr int kWarpCandidates = kCandidates / kSelectWarps;  // per-warp compaction segment
-// Reuse `sample` (dead after threshold selection) to extend the bitmap to 81,920 blocks (327,680
-// tokens) with zero additional shared memory (44,240 B total).
-constexpr int kBitmapWords    = 2560;  // ascending emission via a block bitmap: nb <= 81920
+constexpr int kBitmapWords      = 2048;  // ascending emission: one window = 65536 block ids
+constexpr int kCandPerThread   = kCandidates / kSelectThreads;
 
 struct SelectShared {
     int histogram[256];
     int digit[3];
-    std::uint32_t cand_key[kCandidates];  // warp w fills [w*256, w*256 + warp_count[w])
-    int cand_id[kCandidates];
-    union {
-        std::uint32_t sample[kSelectThreads];
-        unsigned bitmap[kBitmapWords];
-    };
+    std::uint32_t sample[kSelectThreads];
+    std::uint32_t cand_key[kCandidates];  // [0, cand_count) in arbitrary order
+    int cand_id[kCandidates];             // taken candidates keep their id, the rest -1 (emission)
+    int cand_count;
+    unsigned bitmap[kBitmapWords];
     int warp_count[kSelectWarps + 1];
     int warp_gt[kSelectWarps];
     int warp_eq[kSelectWarps];
@@ -438,7 +562,8 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     const float* __restrict__ scores, std::int32_t max_blocks, std::int32_t ld,
     const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ selected,
     std::int32_t* __restrict__ counts) {
-    static_assert(kBitmapWords % kSelectThreads == 0, "bitmap words divisible by thread count");
+    static_assert(kSelectThreads * 4 == kBitmapWords, "four bitmap words per thread");
+    static_assert(kCandPerThread * kSelectThreads == kCandidates, "whole candidates per thread");
     __shared__ SelectShared sh;
     pdl_trigger();
     pdl_wait();
@@ -468,10 +593,10 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
         threshold = radix_select(rank, [&](auto&& fn) { fn(sh.sample[thread], true); }, sh).prefix;
     }
 
-    // ---- Compact the candidates (key >= threshold) into per-warp segments: no shared atomics.
-    // Downstream readers bound every warp segment by `warp_count[w]`, so unused slots need no clear.
+    // ---- Compact the candidates (key >= threshold) into the shared list.
+    if (thread == 0) sh.cand_count = 0;
+    __syncthreads();
     // Rows are padded to a multiple of 4 floats: lane loads 4 consecutive scores per access.
-    int warp_found = 0;
     const int vectors = (nb + 3) / 4;
     for (int base = warp * 32; base < vectors; base += kSelectThreads * kSelectBatch) {
         float4 v[kSelectBatch];
@@ -480,103 +605,123 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
             const int vi = base + j * kSelectThreads + lane;
             v[j]         = vi < vectors ? load_vec<float4>(row + 4 * vi) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
+        // Count the batch's candidates (one shared atomic reserves the warp's slots), then write.
+        int batch = 0;
 #pragma unroll
         for (int j = 0; j < kSelectBatch; ++j) {
-            const int vi       = base + j * kSelectThreads + lane;
-            const float e[4]   = {v[j].x, v[j].y, v[j].z, v[j].w};
+            const int vi     = base + j * kSelectThreads + lane;
+            const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = 4 * vi + k;
+                batch += __popc(__ballot_sync(kFullWarpMask, i < nb && ordered_score_bits(e[k]) >= threshold));
+            }
+        }
+        if (batch == 0) continue;
+        int slot = 0;
+        if (lane == 0) slot = atomicAdd(&sh.cand_count, batch);
+        slot = __shfl_sync(kFullWarpMask, slot, 0);
+#pragma unroll
+        for (int j = 0; j < kSelectBatch; ++j) {
+            const int vi     = base + j * kSelectThreads + lane;
+            const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int i            = 4 * vi + k;
                 const std::uint32_t kv = ordered_score_bits(e[k]);
                 const bool take        = i < nb && kv >= threshold;
                 const unsigned bits    = __ballot_sync(kFullWarpMask, take);
-                const int slot         = warp_found + __popc(bits & lower_lanes);
-                if (take && slot < kWarpCandidates) {
-                    sh.cand_key[warp * kWarpCandidates + slot] = kv;
-                    sh.cand_id[warp * kWarpCandidates + slot]  = i;
+                const int own          = slot + __popc(bits & lower_lanes);
+                if (take && own < kCandidates) {
+                    sh.cand_key[own] = kv;
+                    sh.cand_id[own]  = i;
                 }
-                warp_found += __popc(bits);
+                slot += __popc(bits);
             }
         }
     }
-    if (lane == 0) sh.warp_count[warp] = warp_found;
     __syncthreads();
-    int candidates = 0;
-    bool overflow  = false;
-    for (int w = 0; w < kSelectWarps; ++w) {
-        candidates += sh.warp_count[w];
-        overflow |= sh.warp_count[w] > kWarpCandidates;
-    }
+    const int candidates = sh.cand_count;
 
-    if (candidates >= qsa::kTopBlocks && !overflow && nb <= kBitmapWords * 32) {
-        // Each warp histograms its own segment's valid candidates.
-        const int own = sh.warp_count[warp];
+    if (candidates >= qsa::kTopBlocks && candidates <= kCandidates) {
         const RadixResult r = radix_select(
             qsa::kTopBlocks,
             [&](auto&& fn) {
-                for (int base = 0; base < own; base += 32) {
-                    const int i = base + lane;
-                    fn(i < own ? sh.cand_key[warp * kWarpCandidates + i] : 0u, i < own);
+                for (int base = 0; base < candidates; base += kSelectThreads) {
+                    const int i = base + thread;
+                    fn(i < candidates ? sh.cand_key[i] : 0u, i < candidates);
                 }
             },
             sh);
-        const int nb_words = (nb + 31) >> 5;
-        for (int i = thread; i < nb_words; i += kSelectThreads) sh.bitmap[i] = 0u;
-        __syncthreads();
-        for (int j = lane; j < own; j += 32) {
-            const int c             = warp * kWarpCandidates + j;
-            const std::uint32_t key = sh.cand_key[c] & r.mask;
-            bool take               = key > r.prefix;
-            if (key == r.prefix) {
-                if (r.want == r.bucket) {
-                    take = true;
-                } else {  // exact score ties: the lowest block ids win
-                    const int id = sh.cand_id[c];
-                    int rank     = 0;
-                    for (int w = 0; w < kSelectWarps; ++w) {
-                        const int base = w * kWarpCandidates;
-                        const int wc   = sh.warp_count[w];
-                        for (int o = 0; o < wc; ++o) {
-                            rank += (sh.cand_key[base + o] & r.mask) == r.prefix &&
-                                    sh.cand_id[base + o] < id;
+        bool take[kCandPerThread];
+#pragma unroll
+        for (int k = 0; k < kCandPerThread; ++k) {
+            const int c = thread + k * kSelectThreads;
+            take[k]     = false;
+            if (c < candidates) {
+                const std::uint32_t key = sh.cand_key[c] & r.mask;
+                take[k]                 = key > r.prefix;
+                if (key == r.prefix) {
+                    if (r.want == r.bucket) {
+                        take[k] = true;
+                    } else {  // exact score ties: the lowest block ids win
+                        const int id = sh.cand_id[c];
+                        int rank     = 0;
+                        for (int o = 0; o < candidates; ++o) {
+                            rank += (sh.cand_key[o] & r.mask) == r.prefix && sh.cand_id[o] < id;
                         }
+                        take[k] = rank < r.want;
                     }
-                    take = rank < r.want;
                 }
             }
-            if (take) atomicOr(&sh.bitmap[sh.cand_id[c] >> 5], 1u << (sh.cand_id[c] & 31));
         }
-        __syncthreads();
-        // Ascending emission: thread t owns bitmap words [Wt, Wt + W); an exclusive scan of the
-        // per-thread bit counts gives each thread its first output slot.
+        __syncthreads();  // every tie rank read the ids before they are cleared
+#pragma unroll
+        for (int k = 0; k < kCandPerThread; ++k) {
+            const int c = thread + k * kSelectThreads;
+            if (c < candidates && !take[k]) sh.cand_id[c] = -1;
+        }
+        // Ascending emission, one window of 65536 block ids at a time: thread t owns bitmap words
+        // [4t, 4t + 4); an exclusive scan of the per-thread bit counts gives its first output slot.
         constexpr int kWordsPerThread = kBitmapWords / kSelectThreads;
-        unsigned words[kWordsPerThread];
-        int bits = 0;
-        const int wbase = thread * kWordsPerThread;
-#pragma unroll
-        for (int k = 0; k < kWordsPerThread; ++k) {
-            const int wi = wbase + k;
-            words[k]     = wi < nb_words ? sh.bitmap[wi] : 0u;
-            bits += __popc(words[k]);
-        }
-        int inclusive = bits;
-#pragma unroll
-        for (int offset = 1; offset < 32; offset <<= 1) {
-            const int v = __shfl_up_sync(kFullWarpMask, inclusive, offset);
-            if (lane >= offset) inclusive += v;
-        }
-        if (lane == 31) sh.warp_count[warp] = inclusive;
-        __syncthreads();
-        int slot = inclusive - bits;
-        for (int w = 0; w < warp; ++w) slot += sh.warp_count[w];
-#pragma unroll
-        for (int k = 0; k < kWordsPerThread; ++k) {
-            unsigned word = words[k];
-            while (word != 0u) {
-                const int b = __ffs(word) - 1;
-                out[slot++] = (thread * kWordsPerThread + k) * 32 + b;
-                word &= word - 1u;
+        constexpr int kWindow         = kBitmapWords * 32;
+        int emitted = 0;
+        for (int window = 0; window < nb; window += kWindow) {
+            for (int i = thread; i < kBitmapWords; i += kSelectThreads) sh.bitmap[i] = 0u;
+            __syncthreads();
+            for (int c = thread; c < candidates; c += kSelectThreads) {
+                const int id = sh.cand_id[c] - window;
+                if (sh.cand_id[c] >= window && id < kWindow) atomicOr(&sh.bitmap[id >> 5], 1u << (id & 31));
             }
+            __syncthreads();
+            unsigned words[kWordsPerThread];
+            int bits = 0;
+#pragma unroll
+            for (int k = 0; k < kWordsPerThread; ++k) {
+                words[k] = sh.bitmap[thread * kWordsPerThread + k];
+                bits += __popc(words[k]);
+            }
+            int inclusive = bits;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int v = __shfl_up_sync(kFullWarpMask, inclusive, offset);
+                if (lane >= offset) inclusive += v;
+            }
+            if (lane == 31) sh.warp_count[warp] = inclusive;
+            __syncthreads();
+            int slot = emitted + inclusive - bits;
+            for (int w = 0; w < warp; ++w) slot += sh.warp_count[w];
+#pragma unroll
+            for (int k = 0; k < kWordsPerThread; ++k) {
+                unsigned word = words[k];
+                while (word != 0u) {
+                    const int b = __ffs(word) - 1;
+                    out[slot++] = window + (thread * kWordsPerThread + k) * 32 + b;
+                    word &= word - 1u;
+                }
+            }
+            for (int w = 0; w < kSelectWarps; ++w) emitted += sh.warp_count[w];
+            __syncthreads();  // warp_count and the bitmap are reused by the next window
         }
         return;
     }
@@ -702,7 +847,27 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
         if (need_scores) {
             const auto* q_ptr = static_cast<const __nv_bfloat16*>(
                 q_idx + static_cast<std::int64_t>(begin) * qsa::kIdxHeads * qsa::kIdxDim);
-            if (chunk <= kScoreTokensSmall) {
+            static const bool idx_fast = [] {
+                const char* e = std::getenv("QWENGINE_IDX_FAST");
+                return e == nullptr || e[0] != '0';
+            }();
+            if (idx_fast && chunk <= 8) {
+                const int tiles_per_cta = std::max(2, (total_tiles + 339) / 340);
+                const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta));
+                if (chunk <= 4) {
+                    CUDA_CHECK(pdl_launch(indexer_score_decode_kernel<1>, grid,
+                                          dim3(kDecodeScoreWarps * 32), 0, stream, q_ptr,
+                                          static_cast<const __nv_bfloat16*>(block_keys),
+                                          positions + begin, chunk, max_blocks, tiles_per_cta, scores,
+                                          ld));
+                } else {
+                    CUDA_CHECK(pdl_launch(indexer_score_decode_kernel<2>, grid,
+                                          dim3(kDecodeScoreWarps * 32), 0, stream, q_ptr,
+                                          static_cast<const __nv_bfloat16*>(block_keys),
+                                          positions + begin, chunk, max_blocks, tiles_per_cta, scores,
+                                          ld));
+                }
+            } else if (chunk <= kScoreTokensSmall) {
                 const int tiles_per_cta = 2;
                 const dim3 grid(
                     static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
