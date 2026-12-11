@@ -38,13 +38,14 @@ Commands
 
 Settings: environment variables, or shell assignments in $CONFIG (the environment wins).
   QWENGINE_MODEL_DIR      model folder (default \$ROOT/models/Qwen4-35B-A3B-NVFP4-Abliterated)
-  QWENGINE_DFLASH_DIR     optional DFlash2 draft checkpoint folder (replaces MTP when set)
+  QWENGINE_DFLASH_DIR     DFlash2 draft checkpoint folder (auto-detected at <model>/dflash2; set "none" to use MTP)
   QWENGINE_LOOP_DIR       optional recurrent-depth loop adapter folder (e.g. Looped-Qwen4-35B-A3B)
   QWENGINE_LOOP_DEPTH     loop core passes when QWENGINE_LOOP_DIR is set (1=off, 2, 3)
   QWENGINE_LOOP_CD_OMEGA  optional LoopCD-Hidden extrapolation weight (e.g. 0.15)
   HOST, PORT              bind address (default 127.0.0.1, 8004)
-  QWENGINE_CTX            context length in tokens (default 262144)
-  QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default 4096)
+  QWENGINE_CTX            context length in tokens (default: 262144 on >=32 GB, 65536 on 24 GB)
+  QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default: 4096 on >=32 GB, 2048 on 24 GB)
+  QWENGINE_EMBED_VRAM     optional 0|1 override for token embedding placement (auto keeps on host on 24 GB)
   QWENGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--kv k8v4")
   QWENGINE_START_TIMEOUT  seconds start waits for /health (default 180)
 Relative paths are relative to \$ROOT ($ROOT).
@@ -78,7 +79,7 @@ case "${1:-help}" in
 esac
 
 # ---- settings: config file, then the environment on top ----------------------------------------------
-VARS=(QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
+VARS=(QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -100,6 +101,8 @@ profile_ctx='262144'
 profile_prefill_chunk='4096'
 profile_model_id='qwen4-35b-a3b'
 profile_directory='Qwen4-35B-A3B-NVFP4-Abliterated'
+profile_cuda_arch=''
+profile_vram_tier=''
 profile_flags=(--kv k8v8 --spec auto --default-max-tokens 32768 --model-id qwen4-35b-a3b)
 profile_required=(config.json generation_config.json model.safetensors.index.json tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json tokenizer-compat/chat_template.jinja)
 if [[ -r "$PROFILE" ]]; then
@@ -113,16 +116,22 @@ PORT="${PORT:-$profile_port}"
 QWENGINE_CTX="${QWENGINE_CTX:-$profile_ctx}"
 QWENGINE_PREFILL_CHUNK="${QWENGINE_PREFILL_CHUNK:-$profile_prefill_chunk}"
 QWENGINE_MODEL_DIR="$(absolute "${QWENGINE_MODEL_DIR:-models/$profile_directory}")"
-QWENGINE_DFLASH_DIR="$(absolute "${QWENGINE_DFLASH_DIR-}")"
-if [[ -z "$QWENGINE_DFLASH_DIR" && -f "$QWENGINE_MODEL_DIR/dflash2/config.json" ]]; then
-  QWENGINE_DFLASH_DIR="$QWENGINE_MODEL_DIR/dflash2"
+if [[ "${QWENGINE_DFLASH_DIR-}" == none || "${QWENGINE_DFLASH_DIR-}" == off ]]; then
+  QWENGINE_DFLASH_DIR=""
+else
+  QWENGINE_DFLASH_DIR="$(absolute "${QWENGINE_DFLASH_DIR-}")"
+  if [[ -z "$QWENGINE_DFLASH_DIR" && -f "$QWENGINE_MODEL_DIR/dflash2/config.json" && -f "$QWENGINE_MODEL_DIR/dflash2/model.safetensors" ]]; then
+    QWENGINE_DFLASH_DIR="$QWENGINE_MODEL_DIR/dflash2"
+  fi
 fi
 QWENGINE_LOOP_DIR="$(absolute "${QWENGINE_LOOP_DIR-}")"
 QWENGINE_LOOP_DEPTH="${QWENGINE_LOOP_DEPTH-}"
 QWENGINE_LOOP_CD_OMEGA="${QWENGINE_LOOP_CD_OMEGA-}"
+QWENGINE_EMBED_VRAM="${QWENGINE_EMBED_VRAM-}"
+QWENGINE_DFLASH_CODEBOOK_VRAM="${QWENGINE_DFLASH_CODEBOOK_VRAM-}"
 QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
 QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
-export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
+export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
 
 # ---- helpers --------------------------------------------------------------------------------------
 case "$HOST" in
@@ -306,7 +315,11 @@ cmd_status() {
     state="unit $UNIT: $(unit_state)"
   fi
   say "Server:  $state"
-  say "Binary:  $SERVER"
+  if [[ -n "$profile_cuda_arch" ]]; then
+    say "Binary:  $SERVER (sm_$profile_cuda_arch${profile_vram_tier:+, $profile_vram_tier profile})"
+  else
+    say "Binary:  $SERVER"
+  fi
   say "Model:   $QWENGINE_MODEL_DIR (ctx $QWENGINE_CTX)"
   if health="$(http_get /health)"; then
     models="$(http_get /v1/models || true)"

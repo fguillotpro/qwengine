@@ -4,6 +4,7 @@
 // E4M3FN row-scaled D256 KV-cache codec shared by standalone append and causal Attention.
 // Persistent scales cross one FP16 represented-value boundary before codes are formed.
 
+#include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/qsa/paged_kv_address.cuh"
 
 #include <cuda_fp16.h>
@@ -69,9 +70,7 @@ __device__ __forceinline__ std::uint16_t kv_cache_fp8_quant_code2(float x0, floa
 }
 
 __device__ __forceinline__ __half2 kv_cache_fp8_code2_to_half2(std::uint16_t storage) {
-    __nv_fp8x2_e4m3 value;
-    value.__x = storage;
-    return static_cast<__half2>(value);
+    return half2_from_e4m3x2(storage);
 }
 
 __device__ __forceinline__ __half2 kv_cache_fp8_dequant_code2_to_half2(std::uint16_t storage,

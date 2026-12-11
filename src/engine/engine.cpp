@@ -99,27 +99,37 @@ std::filesystem::path resolve_tokenizer_dir(const std::filesystem::path& model_d
 
 // QWENGINE_DRAFT_SHAPE="scale/cut[,scale/cut...]" sets the drafter proposal shaping
 // per draft slot (entry j -> slot j; the last entry repeats for later slots). Default 0.6/0.9 for
-// every slot: +7.8% +- 1.4% DMTP accepted drafts/round at t=1.0 (108 paired requests, fresh seeds);
+// every slot: +7.8% +- 1.4% accepted drafts/round at t=1.0 (108 paired requests, fresh seeds);
 // "1/1" restores the unshaped proposal. Outputs stay exact (verification uses the shaped q).
 void apply_draft_shape(kernels::SamplingConfig& sampling) {
     static const std::vector<std::pair<float, float>> shape = [] {
         std::vector<std::pair<float, float>> out;
         const char* env = std::getenv("QWENGINE_DRAFT_SHAPE");
-        std::string spec(env != nullptr ? env : "0.6/0.9");
+        std::string spec((env != nullptr && env[0] != '\0') ? env : "0.6/0.9");
         std::size_t start = 0;
-        while (start <= spec.size() && out.size() < 8) {
-            const std::size_t end   = std::min(spec.find(',', start), spec.size());
-            const std::string item  = spec.substr(start, end - start);
+        while (start < spec.size() && out.size() < 8) {
+            const std::size_t end  = std::min(spec.find(',', start), spec.size());
+            const std::string item = spec.substr(start, end - start);
+            start                  = end + 1;
+            if (item.empty()) continue;
             const std::size_t slash = item.find('/');
-            const float scale       = std::stof(item.substr(0, slash));
-            const float cut = slash == std::string::npos ? 1.0f : std::stof(item.substr(slash + 1));
-            if (!(scale > 0.0f) || !(cut > 0.0f) || cut > 1.0f) {
+            float scale = 0.0f;
+            float cut   = 0.0f;
+            try {
+                scale = std::stof(item.substr(0, slash));
+                cut   = slash == std::string::npos ? 1.0f : std::stof(item.substr(slash + 1));
+            } catch (const std::exception&) {
+                throw std::invalid_argument("QWENGINE_DRAFT_SHAPE: bad entry '" + item + "'");
+            }
+            if (!std::isfinite(scale) || !std::isfinite(cut) || !(scale > 0.0f) || !(cut > 0.0f) ||
+                cut > 1.0f) {
                 throw std::invalid_argument("QWENGINE_DRAFT_SHAPE: bad entry '" + item + "'");
             }
             out.emplace_back(scale, cut);
-            start = end + 1;
         }
-        spdlog::info("draft shaping: {} per-slot entries from QWENGINE_DRAFT_SHAPE={}", out.size(), spec);
+        if (out.empty()) { out.emplace_back(0.6f, 0.9f); }
+        spdlog::info("draft shaping: {} per-slot entries from QWENGINE_DRAFT_SHAPE={}", out.size(),
+                     spec);
         return out;
     }();
     if (shape.empty()) return;
@@ -354,6 +364,9 @@ void Engine::Impl::start_runtime() {
         break;
     case KvCacheStorage::K8V4:
         ro.kv = kernels::QsaKvFormat::K8V4;
+        break;
+    case KvCacheStorage::K4V4:
+        ro.kv = kernels::QsaKvFormat::K4V4;
         break;
     case KvCacheStorage::BF16:
         ro.kv = kernels::QsaKvFormat::BF16;

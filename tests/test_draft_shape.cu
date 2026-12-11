@@ -1,4 +1,4 @@
-// qwengine-fast: draft_shaped_sample (drafter proposal shaping) against a CPU oracle.
+// Test draft_shaped_sample (drafter proposal shaping) against a CPU oracle.
 //   1. scale 1 / cut 1 reproduces the unshaped softmax and the old inverse-CDF pick.
 //   2. cut < 1 keeps the shortest highest-probability set reaching the cut (ties: lower index),
 //      renormalised, zeros elsewhere.

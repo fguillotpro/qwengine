@@ -11,11 +11,12 @@ namespace qwengine::serve {
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " --model-dir PATH [options]\n"
-           "Serves the OpenAI Chat Completions API (/v1/chat/completions, /v1/models, /health).\n"
+           "Serves the OpenAI Chat Completions API (/v1/chat/completions, /v1/models, /health)\n"
+           "and the Anthropic Messages API (/v1/messages, /v1/messages/count_tokens).\n"
            "\nServer:\n"
            "  --host H                  bind address (default 127.0.0.1)\n"
            "  --port N                  port (default 8002)\n"
-           "  --api-key KEY             require 'Authorization: Bearer KEY'\n"
+           "  --api-key KEY             require 'Authorization: Bearer KEY' (or 'x-api-key: KEY')\n"
            "  --model-id ID             public model id (default qwen4-35b-a3b)\n"
            "  --max-pending N           queued requests besides the active one (default 8)\n"
            "  --pending-timeout-ms N    queue wait limit (default 30000)\n"

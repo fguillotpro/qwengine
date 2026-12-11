@@ -129,6 +129,8 @@ public:
     [[nodiscard]] SafetensorsRef at(std::string_view name) const; // throws when absent
     [[nodiscard]] bool contains(std::string_view name) const { return static_cast<bool>(find(name)); }
     [[nodiscard]] std::vector<std::byte> read(std::string_view name) const;
+    // Overlay tensors from an extra .safetensors file (replaces matching names in index_).
+    std::size_t overlay(const std::filesystem::path& path);
 
 private:
     std::vector<std::unique_ptr<SafetensorsFile>> files_;

@@ -2,6 +2,7 @@
 // qwengine changes: Chat Completions/models/health routes only; spdlog request and stats lines.
 #include "serve/http_server.h"
 
+#include "serve/anthropic_messages.h"
 #include "serve/openai_common.h"
 
 #include <nlohmann/json.hpp>
@@ -15,12 +16,26 @@
 namespace qwengine::serve {
 namespace {
 
-void write_internal_error(httplib::Response& res, const std::string& message) {
+bool is_anthropic_path(const std::string& path) {
+    return path == "/v1/messages" || path.rfind("/v1/messages/", 0) == 0;
+}
+
+void write_route_error(const httplib::Request& req, httplib::Response& res, const ApiError& error) {
+    if (is_anthropic_path(req.path)) {
+        res.status = error.status;
+        res.set_content(make_anthropic_error_body(error), "application/json");
+    } else {
+        write_openai_error(res, error);
+    }
+}
+
+void write_internal_error(const httplib::Request& req, httplib::Response& res,
+                          const std::string& message) {
     ApiError error;
     error.status  = 500;
     error.type    = "internal_error";
     error.message = message;
-    write_openai_error(res, error);
+    write_route_error(req, res, error);
 }
 
 } // namespace
@@ -112,7 +127,7 @@ void HttpServer::register_routes() {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
              {"Access-Control-Expose-Headers", "x-request-id"},
-             {"Access-Control-Allow-Headers", "Authorization, Content-Type"},
+             {"Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"},
              {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}});
         // CORS preflight carries no credentials; answer it without auth.
         server_.Options(R"(.*)",
@@ -124,13 +139,16 @@ void HttpServer::register_routes() {
         if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
-        if (!matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key)) {
+        // Anthropic-style clients send the key as x-api-key instead of a Bearer token.
+        const bool key_ok = matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key) ||
+                            (req.has_header("x-api-key") && req.get_header_value("x-api-key") == options_.api_key);
+        if (!key_ok) {
             ApiError error;
             error.status  = 401;
             error.type    = "invalid_request_error";
             error.code    = "invalid_api_key";
             error.message = "missing or invalid API key";
-            write_openai_error(res, error);
+            write_route_error(req, res, error);
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;
@@ -145,13 +163,13 @@ void HttpServer::register_routes() {
                 if (e.error().status >= 500) {
                     logger_->error("{} {}: {}", req.method, req.path, e.error().message);
                 }
-                write_openai_error(res, e.error());
+                write_route_error(req, res, e.error());
             } catch (const std::exception& e) {
                 logger_->error("{} {}: {}", req.method, req.path, e.what());
-                write_internal_error(res, e.what());
+                write_internal_error(req, res, e.what());
             } catch (...) {
                 logger_->error("{} {}: unknown error", req.method, req.path);
-                write_internal_error(res, "unknown error");
+                write_internal_error(req, res, "unknown error");
             }
         });
 
@@ -170,6 +188,13 @@ void HttpServer::register_routes() {
     server_.Post("/v1/chat/completions",
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_chat_completions(req, res);
+                 });
+    server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_anthropic_messages(req, res);
+    });
+    server_.Post("/v1/messages/count_tokens",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_anthropic_count_tokens(req, res);
                  });
 }
 

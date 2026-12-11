@@ -51,11 +51,22 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 
     try {
         SafetensorsModel sf(options_.model_dir);
+        if (const char* ov = std::getenv("QWENGINE_MTP_OVERRIDE"); ov != nullptr && ov[0] != '\0') {
+            const std::size_t n_ov = sf.overlay(ov);
+            spdlog::info("runtime: overlaid {} tensors from QWENGINE_MTP_OVERRIDE={}", n_ov, ov);
+        }
+        StateOptions est_sopt;
+        est_sopt.max_context = options_.max_context;
+        est_sopt.kv_format   = options_.kv;
+        est_sopt.has_mtp     = options_.mtp;
+        est_sopt.has_dflash  = has_dflash;
+        const std::uint64_t est_state_bytes = ModelState::device_bytes(est_sopt);
         WeightsOptions wopt;
-        wopt.dense_bf16       = options_.dense_bf16;
-        wopt.load_mtp_experts = options_.mtp;
-        wopt.read_threads     = options_.read_threads;
-        weights_              = ModelWeights::load(sf, stream_, wopt);
+        wopt.dense_bf16         = options_.dense_bf16;
+        wopt.load_mtp_experts   = options_.mtp;
+        wopt.read_threads       = options_.read_threads;
+        wopt.embed_vram_reserve = std::max<std::uint64_t>(4ull << 30, est_state_bytes + (2560ull << 20));
+        weights_                = ModelWeights::load(sf, stream_, wopt);
         if (options_.enable_vision) {
             vision_encoder_ = VisionEncoder::try_load(sf, stream_);
         }
@@ -121,10 +132,6 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
-        const int32_t eos =
-            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-        ple_store_ = std::make_unique<io::PleStore>(sf, eos);
-
         StateOptions sopt;
         sopt.max_context     = options_.max_context;
         sopt.kv_format       = options_.kv;
@@ -149,8 +156,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         cublas_ = std::make_unique<kernels::CublasLtContext>();
 
         // Keep the 19.07 GiB PLE table directly in VRAM on 48-96+ GB GPUs (zero page faults,
-        // zero host gather, zero PCIe traffic). On 32 GB GPUs, stay on mmap + parallel gather +
-        // background sequential page-cache pre-warming.
+        // zero host gather, zero PCIe traffic). Decide VRAM placement before opening PleStore so
+        // QWENGINE_PLE_INT4=1 does not build and immediately discard a 10.73 GiB host table.
         int force_ple_vram = -1;
         if (const char* env = std::getenv("QWENGINE_PLE_VRAM")) {
             if (std::strcmp(env, "0") == 0) force_ple_vram = 0;
@@ -158,6 +165,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
         std::size_t free_vram = 0, total_vram = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        constexpr std::uint64_t kPleEstBytes = 20ULL << 30;
+        const bool likely_ple_vram =
+            (force_ple_vram == 1) ||
+            (force_ple_vram != 0 && free_vram >= kPleEstBytes + (2ULL << 30));
+
+        const int32_t eos =
+            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+        ple_store_ = std::make_unique<io::PleStore>(sf, eos, /*allow_int4=*/!likely_ple_vram);
+
         const std::uint64_t ple_total_bytes = ple_store_->table_bytes();
         const bool load_ple_vram =
             (force_ple_vram == 1) ||
@@ -206,7 +222,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          double(ple_total_bytes) / double(1ULL << 30), ple_secs);
         } else {
             const std::size_t ple_bytes =
-                std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
+                std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_[0] = MappedHostBuffer(ple_bytes);
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm();
@@ -233,6 +249,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();
     ctx.ple_weight_scale = ple_store_->weight_scale();
+    ctx.ple_int4         = !ple_in_vram() && ple_store_->is_int4();
     ctx.ple_device_table = ple_device_table_;
     ctx.dense_bf16       = options_.dense_bf16;
     ctx.fp8_path         = options_.fp8_path;
@@ -397,6 +414,12 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         stage_slot_ = 0;
     }
+    const int32_t total_end = position_ + int32_t(tokens.size());
+    constexpr int32_t kSwaKeepRing = 2048;
+    const int32_t swa_keep_from =
+        (hooks && hooks->after_chunk)
+            ? std::min(total_end, hooks->min_snapshot_position) - kSwaKeepRing
+            : total_end - kSwaKeepRing;
     std::size_t done = 0;
     while (done < tokens.size()) {
         int32_t T =
@@ -406,7 +429,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision);
+        const bool skip_swa = (position_ + T) <= swa_keep_from;
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision, skip_swa);
         done += std::size_t(T);
     }
     if (!hooks) CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -416,7 +440,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks, const VisionPrefillInput* vision) {
+                                 const PrefillHooks* hooks, const VisionPrefillInput* vision,
+                                 bool skip_swa) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
@@ -547,7 +572,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                 forward_->mtp_layer_prefill(w.X, mio, stream_);
             }
         }
-        if (dflash_weights_.loaded()) {
+        if (dflash_weights_.loaded() && !skip_swa) {
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
     }
@@ -605,11 +630,13 @@ std::string ModelRuntime::summary() const {
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
-      << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
-      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << "PLE " << (ple_in_vram() ? "vram " : (ple_store_->is_int4() ? "int4 " : "mmap "))
+      << double(ple_in_vram() ? ple_store_->table_bytes() : ple_store_->host_bytes()) / kGiB
+      << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
+          : options_.kv == kernels::QsaKvFormat::K4V4 ? "k4v4"
                                                       : "bf16")
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
       << ", mtp " << (options_.mtp ? "on" : "off");

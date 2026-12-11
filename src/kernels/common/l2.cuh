@@ -109,9 +109,13 @@ __device__ __forceinline__ void discard_line(const void* line) {
 // requests it with the default class).
 template <Evict E>
 __device__ __forceinline__ void prefetch(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   if constexpr (hinted<E> && E == Evict::last) asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p));
   else if constexpr (hinted<E> && E == Evict::normal) asm volatile("prefetch.global.L2::evict_normal [%0];" ::"l"(p));
   else asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#else
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#endif
 }
 
 }  // namespace qwengine::kernels::l2

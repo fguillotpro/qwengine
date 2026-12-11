@@ -71,11 +71,16 @@ void Forward::join_background(cudaStream_t s) {
     bg_pending_ = false;
 }
 
-cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
-    if (!aux_fork_ || io.pass == Pass::Prefill) return nullptr;
+cudaStream_t Forward::fork_aux_stream(cudaStream_t s) {
+    if (!aux_fork_ || !ctx_.aux_stream || ctx_.aux_stream == s) return nullptr;
     check(cudaEventRecord(aux_fork_, s), "aux fork");
     check(cudaStreamWaitEvent(ctx_.aux_stream, aux_fork_, 0), "aux fork wait");
     return ctx_.aux_stream;
+}
+
+cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
+    if (io.pass == Pass::Prefill) return nullptr;
+    return fork_aux_stream(s);
 }
 
 void Forward::join_aux(cudaStream_t s) {
@@ -111,7 +116,11 @@ void Forward::embed(const StepIo& io, cudaStream_t s) {
 void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
                        const __nv_bfloat16* inject, const Fp8Weight& down, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= k::kGrNormDownMaxTokens) {
+    // Hopper/Blackwell uses 4-CTA cluster gr_norm_down for T <= 16. Pre-sm_90 GPUs without
+    // clusters use single-CTA gr_norm_down for T <= 2 (saves 80 launches/step) and unfused
+    // gr_norm + kFp8N256K8192 for T >= 3 (avoids multi-token register/L2 pressure).
+    const int32_t max_fused = current_device_supports_cluster() ? k::kGrNormDownMaxTokens : 2;
+    if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8 && T <= max_fused) {
         k::gr_norm_down(X, T, hc_norm, inject, down.codes, down.scales, ws.Xn,
                         inject ? ws.inj : nullptr, ws.r, s);
         return;
@@ -155,6 +164,8 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
     if (ctx_.ple_device_table.data != nullptr) {
         k::ple_gather_dequant(ctx_.ple_device_table, io.tokens, io.T, io.ple_history_dev,
                               io.ple_prev1, io.ple_prev2, ws.E, s);
+    } else if (ctx_.ple_int4) {
+        k::ple_dequant_int4(ctx_.ple_rows, io.T, ctx_.ple_weight_scale, ws.E, s);
     } else {
         const uint8_t* rows = io.ple_rows ? io.ple_rows : ctx_.ple_rows;
         k::ple_dequant(rows, io.T, ctx_.ple_weight_scale, ws.E, s);
@@ -187,16 +198,30 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, aux);
     }
     dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
-    if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
     switch (io.pass) {
-    case Pass::Prefill:
+    case Pass::Prefill: {
+        // Overlap w.ab + gdn_gating on aux_stream with gdn_conv_prefill on main stream;
+        // gdn_conv_prefill does not touch ws.linear_ws, ws.ab, ws.g, or ws.beta.
+        const cudaStream_t pf_aux = (T > 64) ? fork_aux_stream(s) : nullptr;
+        if (pf_aux) {
+            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), pf_aux);
+            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, pf_aux);
+        } else {
+            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+        }
         k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass),
                             st.gdn_conv(gi, loop_pass), ws.conv_out, T, s);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        if (pf_aux) {
+            join_aux(s);
+        } else {
+            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+        }
         k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, loop_pass),
                        st.gdn_recurrent(gi, loop_pass), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
         break;
+    }
     case Pass::Decode:
+        if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
         k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            ws.conv_out, s);
         if (aux) join_aux(s);
@@ -205,6 +230,7 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
                                 st.gdn_control(), ws.core, s);
         break;
     case Pass::Verify:
+        if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
         k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            st.gdn_records(loop_pass), T, ws.conv_out, s);
         if (aux) join_aux(s);
@@ -254,10 +280,23 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
                               ws.score_ws_bytes, ws.selected, ws.counts, aux);
     }
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
-    if (!aux) dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    const cudaStream_t pf_aux =
+        (!aux && io.pass == Pass::Prefill && T > 64) ? fork_aux_stream(s) : nullptr;
+    if (pf_aux) {
+        // Overlap indexer branch (idx_qk + prepare + score_topk) on aux_stream with
+        // qsa_qk_norm_rope_kv_append on main stream; buffers and ws.linear_ws are disjoint.
+        dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), pf_aux);
+        k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
+                           st.block_keys, ws.q_idx, pf_aux, io.mrope_pos, io.mrope_ld,
+                           io.rope_delta_dev);
+        k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
+                              ws.score_ws_bytes, ws.selected, ws.counts, pf_aux);
+    } else if (!aux) {
+        dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
+    }
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
                                   ws.k, s, io.mrope_pos, io.mrope_ld, io.rope_delta_dev);
-    if (aux) {
+    if (aux || pf_aux) {
         join_aux(s);
     } else {
         k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,

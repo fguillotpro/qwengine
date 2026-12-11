@@ -5,6 +5,7 @@
 
 #include "core/device.h"
 
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,27 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr,
                  cudaGetErrorName(err), cudaGetErrorString(err));
     std::abort();
+}
+
+int current_device_compute_capability() noexcept {
+    static constexpr int kMaxCachedDevices = 32;
+    static std::atomic<int> cache[kMaxCachedDevices]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { return 0; }
+    if (dev < kMaxCachedDevices) {
+        const int cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached > 0) { return cached; }
+    }
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return 0;
+    }
+    const int cc = major * 10 + minor;
+    if (dev < kMaxCachedDevices && cc > 0) {
+        cache[dev].store(cc, std::memory_order_relaxed);
+    }
+    return cc;
 }
 
 DeviceContext::DeviceContext(int device_id) : device(device_id) {

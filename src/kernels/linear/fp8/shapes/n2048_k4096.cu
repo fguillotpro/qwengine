@@ -10,6 +10,9 @@ using Geometry       = Fp8Geometry<2048, 4096>;
 constexpr auto kKind = LinearEpilogue::GrWrite;
 
 using Gemv = Fp8GemvSchedule<2, 4, 16, 1, Fp8CodeCache::Streaming, 2, 2, 4>;
+// On pre-sm_90 GPUs (e.g. 82-SM RTX 3090), 512 CTAs (128 threads/CTA, MinBlocks=4) eliminates
+// the 10-CTA tail wave of 256 CTAs @ 3 CTAs/SM.
+using GemvPreSm90 = Fp8GemvSchedule<1, 4, 16, 1, Fp8CodeCache::Streaming, 2, 4, 4>;
 using C2   = Fp8SimtSchedule<2, 4, 16, 2, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 4>;
 using C4   = Fp8SimtSchedule<2, 4, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked,
@@ -24,7 +27,10 @@ using Tile16 = Fp8A16KSplitSchedule<8, 16, 1, Fp8A16KSplitCache::Default,
                                     Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 
 Fp8LaunchFn select_a16(std::int32_t tokens) {
-    if (tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>;
+    if (tokens == 1) {
+        return current_device_supports_cluster() ? launch_fp8_gemv<Geometry, kKind, Gemv>
+                                                 : launch_fp8_gemv<Geometry, kKind, GemvPreSm90>;
+    }
     if (tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>;
     if (tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>;
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>;

@@ -84,6 +84,7 @@ public:
     }
     [[nodiscard]] const DFlashSelectorWeights& selector() const noexcept { return selector_; }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept { return fp8_.bytes + bf16_.bytes; }
+    [[nodiscard]] bool codebooks_in_vram() const noexcept { return codebooks_host_.size() == 0; }
     [[nodiscard]] std::uint64_t bytes_read() const noexcept { return bytes_read_; }
 
     // Returns tap slot 0..4 if main decoder layer `l` is a capture site (`target_layer_ids[s] + 1`),
@@ -99,6 +100,7 @@ private:
     DFlashConfig cfg_;
     DeviceBuffer fp8_;
     DeviceBuffer bf16_;
+    HostRegion codebooks_host_;
     Fp8Weight fc_;
     const __nv_bfloat16* hidden_norm_ = nullptr;
     const __nv_bfloat16* norm_        = nullptr;

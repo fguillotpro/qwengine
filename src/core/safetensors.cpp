@@ -14,9 +14,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "core/sysio.h"
 
 namespace qwengine {
 namespace {
@@ -106,13 +104,13 @@ Tensor SafetensorsTensor::view(void* data) const {
 }
 
 SafetensorsFile::SafetensorsFile(const std::filesystem::path& path) : path_(path) {
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    fd_ = sys::open_read(path);
     if (fd_ < 0) { fail_errno(path_, "open failed"); }
     try {
-        struct stat st {};
-        if (::fstat(fd_, &st) != 0) { fail_errno(path_, "fstat failed"); }
-        file_size_ = static_cast<std::uint64_t>(st.st_size);
-        (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+        const std::int64_t size = sys::file_size(fd_);
+        if (size < 0) { fail_errno(path_, "fstat failed"); }
+        file_size_ = static_cast<std::uint64_t>(size);
+        sys::advise_sequential(fd_, 0);
 
         if (file_size_ < 8) { fail(path_, "file shorter than the 8-byte header length"); }
         unsigned char len_bytes[8];
@@ -199,14 +197,14 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path) : path_(path
         index_.reserve(tensors_.size());
         for (std::size_t i = 0; i < tensors_.size(); ++i) { index_.emplace(tensors_[i].name, i); }
     } catch (...) {
-        ::close(fd_);
+        sys::close_fd(fd_);
         fd_ = -1;
         throw;
     }
 }
 
 SafetensorsFile::~SafetensorsFile() {
-    if (fd_ >= 0) { ::close(fd_); }
+    if (fd_ >= 0) { sys::close_fd(fd_); }
 }
 
 SafetensorsFile::SafetensorsFile(SafetensorsFile&& other) noexcept
@@ -217,7 +215,7 @@ SafetensorsFile::SafetensorsFile(SafetensorsFile&& other) noexcept
 
 SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
     if (this != &other) {
-        if (fd_ >= 0) { ::close(fd_); }
+        if (fd_ >= 0) { sys::close_fd(fd_); }
         path_        = std::move(other.path_);
         fd_          = std::exchange(other.fd_, -1);
         file_size_   = other.file_size_;
@@ -256,11 +254,8 @@ void SafetensorsFile::read_range(std::uint64_t offset, std::uint64_t bytes, void
     while (bytes > 0) {
         const std::size_t want =
             static_cast<std::size_t>(std::min<std::uint64_t>(bytes, std::uint64_t(1) << 30));
-        const ssize_t got = ::pread(fd_, out, want, static_cast<off_t>(offset));
-        if (got < 0) {
-            if (errno == EINTR) { continue; }
-            fail_errno(path_, "pread failed");
-        }
+        const std::int64_t got = sys::pread(fd_, out, want, offset);
+        if (got < 0) { fail_errno(path_, "pread failed"); }
         if (got == 0) { fail(path_, "unexpected end of file"); }
         out += got;
         offset += static_cast<std::uint64_t>(got);
@@ -354,6 +349,17 @@ SafetensorsRef SafetensorsModel::at(std::string_view name) const {
     const SafetensorsRef ref = find(name);
     if (!ref) { throw std::runtime_error("safetensors model: no tensor named " + std::string(name)); }
     return ref;
+}
+
+std::size_t SafetensorsModel::overlay(const std::filesystem::path& path) {
+    files_.push_back(std::make_unique<SafetensorsFile>(path));
+    const SafetensorsFile& f = *files_.back();
+    std::size_t count = 0;
+    for (const SafetensorsTensor& t : f.tensors()) {
+        index_.insert_or_assign(t.name, SafetensorsRef{&f, &t});
+        ++count;
+    }
+    return count;
 }
 
 std::vector<std::byte> SafetensorsModel::read(std::string_view name) const {

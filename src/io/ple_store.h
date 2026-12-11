@@ -35,7 +35,12 @@ namespace qwengine::io {
 inline constexpr int kNgramHeads         = dims::kPleHeads;     // 16
 inline constexpr int kNgramHeadsPerOrder = 8;
 inline constexpr int kNgramRowBytes      = dims::kPleRowBytes;  // 128 B (FP8 E4M3)
+inline constexpr int kNgramInt4RowBytes  = 72;                  // 64 B packed mid-tread INT4 + 8 B FP8 E4M3 g16 scales
 inline constexpr int kNgramShards        = 128;
+
+// Quantizes one 128-byte raw FP8 E4M3 PLE row into 72 bytes (64 B packed 4-bit mid-tread nibbles
+// representing (-7.5..+7.5) + 8 B unsigned FP8 E4M3 group-16 amax scales).
+void quantize_ple_row_fp8_to_int4(const std::uint8_t* src_fp8, std::uint8_t* dst_int4) noexcept;
 
 struct PleParams {
     std::int64_t multipliers[3]             = {};
@@ -62,7 +67,8 @@ void ngram_row_ids(const PleParams& p, const std::int32_t* tokens, int T,
 
 class PleStore {
 public:
-    explicit PleStore(const SafetensorsModel& model, std::int32_t eos = dims::kEosToken);
+    explicit PleStore(const SafetensorsModel& model, std::int32_t eos = dims::kEosToken,
+                      bool allow_int4 = true);
     ~PleStore();
 
     PleStore(const PleStore&)            = delete;
@@ -70,11 +76,16 @@ public:
 
     [[nodiscard]] const PleParams& params() const noexcept { return params_; }
     [[nodiscard]] float weight_scale() const noexcept { return params_.weight_scale; }
+    [[nodiscard]] bool is_int4() const noexcept { return int4_; }
+    [[nodiscard]] std::size_t row_bytes() const noexcept { return row_bytes_; }
     [[nodiscard]] std::uint64_t shard_bytes() const noexcept {
         return params_.shard_rows * kNgramRowBytes;
     }
     [[nodiscard]] std::uint64_t table_bytes() const noexcept {
         return params_.total_rows * kNgramRowBytes;
+    }
+    [[nodiscard]] std::uint64_t host_bytes() const noexcept {
+        return params_.total_rows * row_bytes_;
     }
     [[nodiscard]] std::uint64_t lookups() const noexcept { return lookups_; }
     void note_lookups(std::uint64_t n) noexcept { lookups_ += n; }
@@ -107,6 +118,7 @@ private:
         std::uint64_t bytes  = 0;
     };
 
+    void load_resident_int4();
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
@@ -114,6 +126,10 @@ private:
                       std::size_t end) const noexcept;
 
     PleParams params_{};
+    bool int4_                 = false;
+    std::size_t row_bytes_     = kNgramRowBytes;
+    void* resident_buf_        = nullptr;
+    std::size_t resident_bytes_ = 0;
     std::vector<MappedFile> mappings_;
     std::vector<ShardLocation> shard_locs_;
     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files

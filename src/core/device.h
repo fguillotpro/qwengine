@@ -16,6 +16,18 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
 #define CUDA_CHECK(expr) ::qwengine::cuda_check((expr), #expr, __FILE__, __LINE__)
 
+// Compute capability (major * 10 + minor) of the currently active CUDA device (cached per device).
+int current_device_compute_capability() noexcept;
+inline bool current_device_supports_pdl() noexcept {
+    return current_device_compute_capability() >= 90;
+}
+inline bool current_device_supports_cluster() noexcept {
+    return current_device_compute_capability() >= 90;
+}
+inline bool current_device_supports_fp8_mma() noexcept {
+    return current_device_compute_capability() >= 89;
+}
+
 // Non-owning execution facts passed to Ops whose launch policy depends on physical device
 // capacity. DeviceContext remains the owner and authoritative source of both values.
 struct DeviceExecutionView {

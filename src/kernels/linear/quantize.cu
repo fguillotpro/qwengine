@@ -2,6 +2,7 @@
 //   - BF16 [N][K] -> FP8 E4M3FN row-scaled (codes [N][K], BF16 scales [N])
 //   - BF16 [E][N][K] -> NVFP4 (group_size=16, packed E2M1 codes, E4M3 block scales, FP32 tensor scale_2)
 #include "core/device.h"
+#include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/linear/linear.h"
 
@@ -53,19 +54,6 @@ __global__ void quantize_fp8_row_kernel(const __nv_bfloat16* __restrict__ src, s
         const __nv_fp8_e4m3 e(q);
         out[c] = e.__x;
     }
-}
-
-__device__ __forceinline__ std::uint8_t quant_e2m1_pair(float lo, float hi) {
-    // Blackwell sm_120a exact hardware round-to-nearest-even saturated conversion to E2M1x2.
-    std::uint32_t packed;
-    asm("{\n"
-        ".reg .b8 b;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b, %2, %1;\n"
-        "cvt.u32.u8 %0, b;\n"
-        "}"
-        : "=r"(packed)
-        : "f"(lo), "f"(hi));
-    return static_cast<std::uint8_t>(packed & 0xffu);
 }
 
 // One CTA per expert: pass 1 finds expert amax -> weight_scale_2; pass 2 quantizes every 16-elem

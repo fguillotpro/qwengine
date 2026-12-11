@@ -119,9 +119,10 @@ struct EmbeddingTable {
 };
 
 struct WeightsOptions {
-    bool dense_bf16       = false;
-    bool load_mtp_experts = true;
-    int read_threads      = 8;
+    bool dense_bf16                  = false;
+    bool load_mtp_experts            = true;
+    int read_threads                 = 8;
+    std::uint64_t embed_vram_reserve = 4ull << 30;
 };
 
 struct WeightsLoadStats {

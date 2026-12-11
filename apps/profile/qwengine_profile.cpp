@@ -115,6 +115,9 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                     if (fwd.context().ple_device_table.data != nullptr) {
                         k::ple_gather_dequant(fwd.context().ple_device_table, io.tokens, T, nullptr,
                                               io.ple_prev1, io.ple_prev2, ws.E, s);
+                    } else if (fwd.context().ple_int4) {
+                        k::ple_dequant_int4(rt.ple_staging_device(), T,
+                                            rt.ple_store().weight_scale(), ws.E, s);
                     } else {
                         k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
                     }
@@ -128,8 +131,13 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
 
             // Attention GR read (split into gr_norm_down vs gr_up)
             us["03a_attn_gr_down_x40"] += timer.measure_us(s, [&] {
-                k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
-                                L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                if (current_device_supports_cluster() || T <= 2) {
+                    k::gr_norm_down(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data,
+                                    L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                } else {
+                    k::gr_norm(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data, ws.Xn, ws.inj, s);
+                    dense_fp8(ws.Xn, L.attn_gr.down, k::linear_silu_quarter(ws.r));
+                }
             });
             us["03b_attn_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
@@ -185,8 +193,13 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
 
             // MLP GR read (split into gr_norm_down vs gr_up)
             us["10a_mlp_gr_down_x40"] += timer.measure_us(s, [&] {
-                k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
-                                L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                if (current_device_supports_cluster() || T <= 2) {
+                    k::gr_norm_down(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data,
+                                    L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s);
+                } else {
+                    k::gr_norm(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data, ws.Xn, ws.inj, s);
+                    dense_fp8(ws.Xn, L.mlp_gr.down, k::linear_silu_quarter(ws.r));
+                }
             });
             us["10b_mlp_gr_up_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
@@ -371,6 +384,14 @@ int main(int argc, char** argv) {
             else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
                 opt.loop_cd_omega = std::stof(argv[++i]);
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
+            else if (a == "--kv" && i + 1 < argc) {
+                std::string_view v = argv[++i];
+                if (v == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
+                else if (v == "k8v4") opt.kv = k::QsaKvFormat::K8V4;
+                else if (v == "k4v4") opt.kv = k::QsaKvFormat::K4V4;
+                else if (v == "bf16") opt.kv = k::QsaKvFormat::BF16;
+                else throw std::invalid_argument("unknown --kv: " + std::string(v));
+            }
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
             else if (a == "--no-mtp") opt.mtp = false;
             else throw std::invalid_argument("unknown arg: " + std::string(a));

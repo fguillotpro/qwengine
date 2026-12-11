@@ -2,7 +2,9 @@
 // session), speculation controller widths, and CLI option parsing.
 #include "engine/speculation.h"
 #include "qwengine/types.h"
+#include "serve/anthropic_messages.h"
 #include "serve/cli_common.h"
+#include "serve/translate.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
 #include "text/tool_call_parser.h"
@@ -240,7 +242,111 @@ void test_speculation_controller() {
     auto d = ctrl.decide(3, 7, 0.2f);
     require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
     require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
+
+    // Causal confidence trim: width narrows on low-confidence draws while Auto source selection
+    // stays strictly invariant to realized draft draws (no slot-0 distribution bias).
+    engine::SpeculationController df(engine::SpeculationMode::Auto,
+                                     engine::SpeculationController::kMaxDflashDrafts);
+    const std::array<float, 7> hi_q{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 7> lo_q{0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+    const std::array<float, 7> mid_exp{0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    auto d_hi = df.decide(7, 7, 0.72f, 8, hi_q, hi_q);
+    auto d_lo = df.decide(7, 7, 0.72f, 8, lo_q, mid_exp);
+    require(d_hi.source == d_lo.source, "Auto source selection must be invariant to draft draws");
+    if (d_hi.source == engine::SpecSource::Mtp) {
+        require(d_hi.k == 7 && d_lo.k == 2, "expected full width on hi_q and kmin=2 on lo_q");
+    }
     std::cout << "  speculation_controller ok\n";
+}
+
+void test_anthropic_messages_adapter() {
+    serve::RequestLimits limits;
+    limits.default_max_tokens = 256;
+
+    // 1. Null / non-string optional fields do not throw nlohmann::json::type_error, and
+    //    interleaved [text, tool_result, text] blocks preserve chronological order.
+    {
+        const serve::RequestJson body = serve::RequestJson::parse(R"({
+            "model": null,
+            "stream": null,
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": null, "content": "ok"},
+                    {"type": "text", "text": "after"}
+                ]}
+            ]
+        })");
+        const auto req = serve::parse_anthropic_messages_request(body, limits);
+        require(req.model.empty() && !req.stream, "null model/stream defaults");
+        require(req.generation.max_tokens == 128, "parsed max_tokens");
+        require(req.generation.messages.size() == 3, "interleaved user/tool/user turn count");
+        require(req.generation.messages[0].role == ChatRole::User &&
+                    req.generation.messages[0].content[0].text == "before",
+                "first user block before tool_result");
+        require(req.generation.messages[1].role == ChatRole::Tool &&
+                    req.generation.messages[1].tool_call_id == "toolu_1",
+                "tool_result turn in chronological order");
+        require(req.generation.messages[2].role == ChatRole::User &&
+                    req.generation.messages[2].content[0].text == "after",
+                "trailing user block after tool_result");
+    }
+
+    // 2. json_schema + output_config.effort resolves cleanly without 400 conflict.
+    {
+        const serve::RequestJson body = serve::RequestJson::parse(R"({
+            "model": "qwen4",
+            "max_tokens": 64,
+            "output_config": {
+                "effort": "high",
+                "format": {"type": "json_schema", "schema": {"type": "object"}}
+            },
+            "messages": [{"role": "user", "content": "Return JSON"}]
+        })");
+        const auto req = serve::parse_anthropic_messages_request(body, limits);
+        require(req.json_schema.has_value(), "json_schema parsed");
+        require(req.generation.enable_thinking == false, "json_schema disables thinking");
+        require(!req.generation.reasoning_effort.has_value(),
+                "json_schema clears conflicting reasoning_effort");
+        const auto sem = serve::resolve_prompt_semantics(req.generation, serve::ServeOptions{});
+        require(sem.enable_thinking == false, "resolved prompt semantics disables thinking");
+    }
+
+    // 3. max_tokens <= 0 is rejected as invalid_request_error (400).
+    {
+        bool threw = false;
+        try {
+            const serve::RequestJson body = serve::RequestJson::parse(R"({
+                "model": "qwen4",
+                "max_tokens": 0,
+                "messages": [{"role": "user", "content": "hi"}]
+            })");
+            (void)serve::parse_anthropic_messages_request(body, limits);
+        } catch (const serve::ApiException& e) {
+            threw = (e.error().status == 400);
+        }
+        require(threw, "max_tokens=0 should throw 400 ApiException");
+    }
+
+    // 4. Empty json_mode stream omits empty text block and emits Anthropic error format cleanly.
+    {
+        serve::AnthropicStream s("msg_test", "qwen4", /*json_mode=*/true);
+        serve::GenerationOutcome empty_out;
+        const auto events = s.finish(empty_out, std::string("{}"));
+        for (const auto& ev : events) {
+            require(ev.find("content_block_start") == std::string::npos,
+                    "empty json_mode finish should not emit empty text block");
+        }
+        serve::ApiError auth_err;
+        auth_err.status  = 401;
+        auth_err.message = "bad key";
+        const auto err_json = nlohmann::json::parse(serve::make_anthropic_error_body(auth_err));
+        require(err_json.at("type") == "error" &&
+                    err_json.at("error").at("type") == "authentication_error",
+                "401 maps to Anthropic authentication_error");
+    }
+    std::cout << "  anthropic_messages ok\n";
 }
 
 void test_qwen4_frontend_if_present() {
@@ -360,6 +466,7 @@ int main() {
     test_truncated_tool_batch();
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_anthropic_messages_adapter();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

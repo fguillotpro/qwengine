@@ -10,6 +10,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -208,10 +210,35 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
 
     add_bf16_mat(&w.selector_.hidden_projection, kernels::kDflashSelectorRank, H,
                  "candidate_selector.hidden_projection.weight");
-    add_bf16_ptr(&w.selector_.predecessor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
-                 "candidate_selector.predecessor_codebook");
-    add_bf16_ptr(&w.selector_.successor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
-                 "candidate_selector.successor_codebook");
+
+    // Candidate selector codebooks (2 x [248320, 256] BF16 = 242.5 MiB) are only read via sparse
+    // 16-row lookups inside dflash_select_candidates_kernel. Keep them in VRAM on >= 32 GB GPUs
+    // (>= 4 GiB headroom remaining), and in zero-copy pinned host memory on 24 GB GPUs (RTX 3090 /
+    // 4090) to free 242.5 MiB of VRAM for KV context with zero quality impact.
+    const std::size_t cb_elems =
+        std::size_t(dims::kVocab) * std::size_t(kernels::kDflashSelectorRank);
+    const std::size_t cb_bytes       = cb_elems * sizeof(std::uint16_t);
+    const std::size_t cb_total_bytes = align_up(cb_bytes) + align_up(cb_bytes);
+
+    int force_cb_vram = -1;
+    if (const char* env = std::getenv("QWENGINE_DFLASH_CODEBOOK_VRAM")) {
+        if (std::strcmp(env, "0") == 0) force_cb_vram = 0;
+        else if (std::strcmp(env, "1") == 0) force_cb_vram = 1;
+    } else if (const char* env = std::getenv("QWENGINE_EMBED_VRAM")) {
+        if (std::strcmp(env, "0") == 0) force_cb_vram = 0;
+    }
+    std::size_t free_vram = 0, total_vram = 0;
+    const bool cb_in_vram =
+        (force_cb_vram == 1) ||
+        (force_cb_vram != 0 && (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
+         (free_vram >= fp8_cur + bf16_cur + cb_total_bytes + (4ull << 30)));
+
+    if (cb_in_vram) {
+        add_bf16_ptr(&w.selector_.predecessor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
+                     "candidate_selector.predecessor_codebook");
+        add_bf16_ptr(&w.selector_.successor_codebook, dims::kVocab, kernels::kDflashSelectorRank,
+                     "candidate_selector.successor_codebook");
+    }
 
     w.fp8_  = DeviceBuffer(fp8_cur);
     w.bf16_ = DeviceBuffer(bf16_cur);
@@ -256,6 +283,25 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
+    if (!cb_in_vram) {
+        const std::size_t succ_off = align_up(cb_bytes);
+        w.codebooks_host_          = HostRegion(cb_total_bytes);
+        auto* h_base               = reinterpret_cast<std::uint8_t*>(w.codebooks_host_.data());
+        read_bf16_concat(sf, {"candidate_selector.predecessor_codebook"},
+                         static_cast<std::int64_t>(cb_elems),
+                         reinterpret_cast<std::uint16_t*>(h_base), w.bytes_read_);
+        read_bf16_concat(sf, {"candidate_selector.successor_codebook"},
+                         static_cast<std::int64_t>(cb_elems),
+                         reinterpret_cast<std::uint16_t*>(h_base + succ_off), w.bytes_read_);
+        if (!w.codebooks_host_.register_with_cuda()) {
+            throw std::runtime_error("dflash: failed to register host selector codebooks with CUDA");
+        }
+        auto* d_cb_base = static_cast<const std::uint8_t*>(w.codebooks_host_.device_ptr());
+        w.selector_.predecessor_codebook = reinterpret_cast<const __nv_bfloat16*>(d_cb_base);
+        w.selector_.successor_codebook =
+            reinterpret_cast<const __nv_bfloat16*>(d_cb_base + succ_off);
+    }
+
     // Bind zero-copy kv_proj slice (rows 2048..2559 of qkv_proj) for context KV materialization.
     for (int l = 0; l < kernels::kDflashLayers; ++l) {
         auto& L             = w.layers_[std::size_t(l)];
@@ -269,10 +315,11 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
 
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM (fp8 {:.1f} + bf16 {:.1f}), "
-                 "taps=[{},{},{},{},{}], block={}, window={}, causal={}",
+    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM (fp8 {:.1f} + bf16 {:.1f}, "
+                 "codebooks {}), taps=[{},{},{},{},{}], block={}, window={}, causal={}",
                  dflash_dir.filename().string(), secs, double(w.vram_bytes()) / double(1 << 20),
                  double(w.fp8_.bytes) / double(1 << 20), double(w.bf16_.bytes) / double(1 << 20),
+                 w.codebooks_in_vram() ? "vram" : "host 242.5 MiB",
                  w.cfg_.target_layer_ids[0], w.cfg_.target_layer_ids[1], w.cfg_.target_layer_ids[2],
                  w.cfg_.target_layer_ids[3], w.cfg_.target_layer_ids[4], w.cfg_.block_size,
                  w.cfg_.sliding_window, w.cfg_.is_causal);

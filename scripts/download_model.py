@@ -26,22 +26,28 @@ ROOT = Path(__file__).resolve().parents[1]
 SPACE_MARGIN = 1 << 30
 
 
-def load_model(manifest_path):
-    model = json.loads(manifest_path.read_text(encoding="utf-8"))["model"]
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", model["repo_id"]):
-        raise ValueError("Invalid model repo_id in runtime-manifest.json")
-    if not re.fullmatch(r"[0-9a-f]{40}", model["revision"]) or not model["files"]:
+def validate_artifact(spec, label, dir_key):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", spec["repo_id"]):
+        raise ValueError(f"Invalid {label} repo_id in runtime-manifest.json")
+    if not re.fullmatch(r"[0-9a-f]{40}", spec["revision"]) or not spec["files"]:
         raise ValueError(
-            "runtime-manifest.json needs the model's full commit hash and file checksums."
+            f"runtime-manifest.json needs the {label}'s full commit hash and file checksums."
         )
-    for name in (model["directory"], *model["files"]):
+    for name in (spec[dir_key], *spec["files"]):
         relative = Path(name)
         if relative.is_absolute() or ".." in relative.parts or not relative.name:
             raise ValueError(f"Expected a relative path in runtime-manifest.json: {name}")
-    for name, pin in model["files"].items():
+    for name, pin in spec["files"].items():
         if not (re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]) and isinstance(pin["size"], int)):
             raise ValueError(f"Invalid pin for {name} in runtime-manifest.json")
-    return model
+    return spec
+
+
+def load_manifest(manifest_path):
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    model = validate_artifact(raw["model"], "model", "directory")
+    dflash2 = validate_artifact(raw["dflash2"], "dflash2", "subdirectory") if "dflash2" in raw else None
+    return model, dflash2
 
 
 def human(size):
@@ -116,30 +122,13 @@ def report(results):
         print(f"Verified: {name}" if problem is None else f"Mismatch: {name}: {problem}", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument(
-        "--models-dir",
-        type=Path,
-        help="parent folder; the model goes into <DIR>/Qwen4-35B-A3B-NVFP4-Abliterated",
-    )
-    parser.add_argument(
-        "--model-dir", type=Path, help="exact model folder, e.g. an existing download"
-    )
-    parser.add_argument(
-        "--verify-only",
-        action="store_true",
-        help="check the files and report; download and move nothing",
-    )
-    args = parser.parse_args()
-    model = load_model(ROOT / "runtime-manifest.json")
-    files = model["files"]
-    destination = target_directory(args, model).expanduser().absolute()
-    print(f"Model: {model['repo_id']} @ {model['revision']}\nFolder: {destination}", flush=True)
+def sync_artifact(spec, destination, label, verify_only):
+    files = spec["files"]
+    print(f"{label}: {spec['repo_id']} @ {spec['revision']}\nFolder: {destination}", flush=True)
 
-    if args.verify_only:
+    if verify_only:
         if not destination.is_dir():
-            raise ValueError(f"No model folder at {destination}")
+            raise ValueError(f"No {label.lower()} folder at {destination}")
         print(
             f"Verifying {len(files)} files ({human(sum(p['size'] for p in files.values()))})...",
             flush=True,
@@ -152,7 +141,7 @@ def main():
                 f"{len(bad)} of {len(files)} files are missing or do not match the pinned revision.\n"
                 "Run bash setup.sh and choose 2 to download or repair them."
             )
-        print(f"Model verified: {destination}", flush=True)
+        print(f"{label} verified: {destination}", flush=True)
         return
 
     destination.mkdir(parents=True, exist_ok=True)
@@ -198,8 +187,8 @@ def main():
                 flush=True,
             )
             snapshot_download(
-                repo_id=model["repo_id"],
-                revision=model["revision"],
+                repo_id=spec["repo_id"],
+                revision=spec["revision"],
                 local_dir=destination,
                 allow_patterns=missing,
             )
@@ -220,7 +209,42 @@ def main():
             f"Files that did not match are kept in {previous}; delete it once you no longer need them.",
             flush=True,
         )
-    print(f"Model ready: {destination}", flush=True)
+    print(f"{label} ready: {destination}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        help="parent folder; the model goes into <DIR>/Qwen4-35B-A3B-NVFP4-Abliterated",
+    )
+    parser.add_argument(
+        "--model-dir", type=Path, help="exact model folder, e.g. an existing download"
+    )
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="check the files and report; download and move nothing",
+    )
+    parser.add_argument(
+        "--skip-dflash",
+        action="store_true",
+        help="skip downloading/verifying the DFlash2 drafter (<model-dir>/dflash2)",
+    )
+    parser.add_argument(
+        "--dflash-only",
+        action="store_true",
+        help="only download/verify the DFlash2 drafter into <model-dir>/dflash2",
+    )
+    args = parser.parse_args()
+    model, dflash2 = load_manifest(ROOT / "runtime-manifest.json")
+    destination = target_directory(args, model).expanduser().absolute()
+    if not args.dflash_only:
+        sync_artifact(model, destination, "Model", args.verify_only)
+    if dflash2 is not None and not args.skip_dflash:
+        dflash_dest = destination / dflash2["subdirectory"]
+        sync_artifact(dflash2, dflash_dest, "DFlash2", args.verify_only)
 
 
 if __name__ == "__main__":

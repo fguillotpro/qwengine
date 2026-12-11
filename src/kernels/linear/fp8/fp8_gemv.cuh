@@ -14,6 +14,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
+#include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/linear/fp8/fp8_config.h"
@@ -113,9 +114,20 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
 }
 
 __device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {
-    __nv_fp8x2_e4m3 value;
-    value.__x = storage;
-    return static_cast<float2>(value);
+    return float2_from_e4m3x2(storage);
+}
+
+__device__ __forceinline__ float2 decode_fp8_e4m3x2_half(std::uint32_t word, bool high) {
+    if (!high) {
+        return float2_from_e4m3x2(static_cast<std::uint16_t>(word));
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        return float2_from_e4m3x2(static_cast<std::uint16_t>(word >> 16));
+#else
+        const std::uint32_t bits = f16x2_from_e4m3x2_hi_sw(word);
+        return __half22float2(*reinterpret_cast<const __half2*>(&bits));
+#endif
+    }
 }
 
 template <int Values, int Rows, int AccumulatorChains>
@@ -143,9 +155,8 @@ __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&code
         const float2 activation = bf16x2_bits_to_float2(act_words[pair]);
 #pragma unroll
         for (int row = 0; row < Rows; ++row) {
-            const std::uint32_t word   = codes[row].words[pair >> 1];
-            const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-            const float2 weight        = decode_fp8_e4m3x2(packed);
+            const std::uint32_t word = codes[row].words[pair >> 1];
+            const float2 weight      = decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
             accumulators[row][(2 * pair) & kChainMask] =
                 fmaf(weight.x, activation.x, accumulators[row][(2 * pair) & kChainMask]);
             accumulators[row][(2 * pair + 1) & kChainMask] =

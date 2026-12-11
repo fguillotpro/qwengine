@@ -11,7 +11,7 @@ main() {
   local dir="${QWENGINE_DIR:-$HOME/qwengine}"
 
   if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-    echo "This installer needs Linux x86_64 with an NVIDIA RTX 5090 (sm_120a)." >&2
+    echo "This installer needs Linux x86_64 with an NVIDIA GPU (>= 24 GB VRAM: RTX 3090 / 4090 / 5090)." >&2
     exit 1
   fi
   if ! command -v git >/dev/null; then

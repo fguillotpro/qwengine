@@ -5,7 +5,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 export PATH="$ROOT/.tools/bin:$PATH"
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-  printf 'Usage: bash setup.sh [--update]\n\nChoose 1 to install qwengine (build tools and a private CUDA 13.4 toolkit, then build the\nC++ server) and download the pinned satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated checkpoint.\nChoose 2 to download, resume, or upgrade the model to the latest pinned revision.\nChoose 3 to start the server in the foreground with the manifest profile.\nChoose 4, or run bash setup.sh --update, to update this checkout, rebuild the server (only\nwhat changed) and rerun the install steps; if a newer abliterated model version is available,\nit asks whether you want to upgrade (only changed shards are downloaded; replaced shards are\nmoved to <model folder>.previous-<time>/, not deleted).\nChoose 5 to install the qwengine command (start, stop, status, logs, update) as\n~/.local/bin/qwengine.\n\nQWENGINE_MODEL_DIR reuses an existing download of the model. Serving requires Linux x86_64,\nan NVIDIA Blackwell GPU (sm_120a, >= 32 GB VRAM, e.g. RTX 5090 or RTX PRO 6000) and an NVIDIA\ndriver for CUDA 13 (580 or newer). Allow about 46.9 GB for the model plus about 3 GB for software.\n'
+  printf 'Usage: bash setup.sh [--update]\n\nChoose 1 to install qwengine (auto-detects or lets you choose your GPU target: RTX 3090 sm_86,\nRTX 4090 sm_89, RTX 5090 / PRO 6000 sm_120a, or multi-GPU; installs build tools and a private\nCUDA 13.4 toolkit, builds the C++ server) and download the pinned\nsatellitedown/Qwen4-35B-A3B-NVFP4-Abliterated checkpoint + DFlash2 drafter.\nChoose 2 to download, resume, or upgrade the model and DFlash2 drafter to the latest pinned revision.\nChoose 3 to start the server in the foreground with the installed GPU profile.\nChoose 4, or run bash setup.sh --update, to update this checkout, rebuild the server (only\nwhat changed) and rerun the install steps; if a newer abliterated model version is available,\nit asks whether you want to upgrade (only changed shards are downloaded; replaced shards are\nmoved to <model folder>.previous-<time>/, not deleted).\nChoose 5 to install the qwengine command (start, stop, status, logs, update) as\n~/.local/bin/qwengine.\n\nQWENGINE_MODEL_DIR reuses an existing download of the model. QWENGINE_CUDA_ARCH=auto|86|89|120a\nselects a GPU target without prompting. Serving requires Linux x86_64, an NVIDIA GPU with\n>= 24 GB VRAM (Ampere RTX 3090 sm_86, Ada RTX 4090 sm_89, Hopper sm_90, or Blackwell RTX 5090 /\nPRO 6000 sm_120a) and an NVIDIA driver for CUDA 13 (580 or newer). Allow about 47.7 GB for the\nmodel + DFlash2 drafter plus about 3 GB for software.\n'
   exit 0
 fi
 
@@ -236,14 +236,14 @@ fi
 
 while true; do
   printf '\nQwen4-35B-A3B NVFP4 - qwengine\n'
-  printf 'Blackwell sm_120a (>= 32 GB), 262,144-token context, NVFP4 MoE + FP8 dense + k8v8 KV + MTP/DFlash2\n\n'
+  printf 'RTX 3090 (sm_86) / RTX 4090 (sm_89) / RTX 5090 (sm_120a) — >= 24 GB VRAM, NVFP4 MoE + FP8 dense + k8v8 KV + MTP/DFlash2\n\n'
   printf '  1) Install everything (software + C++ engine build + model)\n'
   printf '  2) Download / resume / upgrade model\n'
   printf '  3) Start the server (Ctrl-C to stop)\n'
   printf '  4) Update to the latest version\n'
   printf '  5) Install the qwengine command (~/.local/bin/qwengine)\n'
   printf '  0) Exit\n\n'
-  printf 'Space: ~46.9 GB model files, plus ~3 GB software.\n'
+  printf 'Space: ~47.7 GB model + DFlash2 files, plus ~3 GB software.\n'
   if ! read -r -p "Choose an option: " choice; then
     printf '\n'
     exit 0

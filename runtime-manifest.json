@@ -49,6 +49,21 @@
       }
     }
   },
+  "dflash2": {
+    "repo_id": "incoai/Qwen4-35B-A3B-DFlash2",
+    "revision": "c5a9152602aa9af9165e518f1df3aa09688217fe",
+    "subdirectory": "dflash2",
+    "files": {
+      "config.json": {
+        "size": 2072,
+        "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+      },
+      "model.safetensors": {
+        "size": 790326328,
+        "sha256": "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1"
+      }
+    }
+  },
   "serving": {
     "host": "127.0.0.1",
     "port": 8004,

@@ -222,9 +222,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 #pragma unroll
                     for (int local_row = 0; local_row < kRows; ++local_row) {
                         const std::uint32_t word = row_codes[local_row].words[pair >> 1];
-                        const std::uint16_t packed =
-                            static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-                        weights[local_row] = decode_fp8_e4m3x2(packed);
+                        weights[local_row]       = decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
                     }
 #pragma unroll
                     for (int local_token = 0; local_token < kTile; ++local_token) {
@@ -275,9 +273,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 float2 weights[kRows];
 #pragma unroll
                 for (int local_row = 0; local_row < kRows; ++local_row) {
-                    const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
-                    const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-                    weights[local_row]         = decode_fp8_e4m3x2(packed);
+                    const std::uint32_t word = row_codes[local_row].words[pair >> 1];
+                    weights[local_row]       = decode_fp8_e4m3x2_half(word, (pair & 1) != 0);
                 }
 #pragma unroll
                 for (int local_token = 0; local_token < kTile; ++local_token) {

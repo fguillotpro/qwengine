@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -395,9 +396,16 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             throw std::runtime_error("weights: embed_tokens.weight shape/dtype mismatch");
         }
         std::size_t free_vram = 0, total_vram = 0;
+        int force_embed_vram = -1;
+        if (const char* env = std::getenv("QWENGINE_EMBED_VRAM")) {
+            if (std::strcmp(env, "0") == 0) force_embed_vram = 0;
+            else if (std::strcmp(env, "1") == 0) force_embed_vram = 1;
+        }
         const bool can_vram =
-            (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
-            (free_vram >= expect_bytes + (4ull << 30));
+            (force_embed_vram == 1) ||
+            (force_embed_vram != 0 &&
+             (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
+             (free_vram >= expect_bytes + options.embed_vram_reserve));
         if (can_vram) {
             w.embed_dev_ = DeviceBuffer(expect_bytes);
             auto* d_emb  = static_cast<std::uint8_t*>(w.embed_dev_.p);

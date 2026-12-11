@@ -1,9 +1,14 @@
 // Modified for qwengine from cinference:src/ops/linear/fp8/fp8_dispatch.cpp @ 383e5db. See NOTICE.
 // qwengine: (N, K, epilogue) registry with measured A8 thresholds and forced-path selection.
 
+#include "core/device.h"
 #include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/linear/fp8/fp8_shapes.h"
 #include "kernels/linear/linear.h"
+
+#ifndef QWENGINE_ENABLE_FP8_MMA
+#define QWENGINE_ENABLE_FP8_MMA 1
+#endif
 
 #include <array>
 #include <cstdint>
@@ -51,6 +56,14 @@ bool aligned(const void* p, std::uintptr_t a) {
     return (reinterpret_cast<std::uintptr_t>(p) & (a - 1)) == 0;
 }
 
+bool fp8_a8_available() noexcept {
+#if QWENGINE_ENABLE_FP8_MMA
+    return current_device_supports_fp8_mma();
+#else
+    return false;
+#endif
+}
+
 } // namespace
 
 const char* linear_epilogue_name(LinearEpilogue epilogue) {
@@ -72,10 +85,13 @@ bool linear_fp8_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilog
 
 std::int32_t linear_fp8_a8_min_tokens(std::int32_t n, std::int32_t k) {
     const auto& shape = require_shape(n, k);
-    return shape.a8 == nullptr ? std::numeric_limits<std::int32_t>::max() : shape.a8_min_tokens;
+    return (!fp8_a8_available() || shape.a8 == nullptr) ? std::numeric_limits<std::int32_t>::max()
+                                                        : shape.a8_min_tokens;
 }
 
-bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) { return require_shape(n, k).a8 != nullptr; }
+bool linear_fp8_has_a8(std::int32_t n, std::int32_t k) {
+    return fp8_a8_available() && require_shape(n, k).a8 != nullptr;
+}
 
 std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int32_t max_tokens) {
     if (max_tokens <= 0) throw std::invalid_argument("linear_fp8_workspace_bytes: max_tokens <= 0");
@@ -105,11 +121,18 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     }
     detail::require_epilogue_pointers(epilogue);
 
+    const bool hw_a8 = fp8_a8_available();
     bool use_a8 = false;
     switch (path) {
-    case Fp8LinearPath::Auto: use_a8 = shape.a8 != nullptr && tokens >= shape.a8_min_tokens; break;
+    case Fp8LinearPath::Auto:
+        use_a8 = hw_a8 && shape.a8 != nullptr && tokens >= shape.a8_min_tokens;
+        break;
     case Fp8LinearPath::A16: use_a8 = false; break;
     case Fp8LinearPath::A8:
+        if (!hw_a8) {
+            throw std::invalid_argument(
+                "linear_fp8: A8 FP8 MMA path requires sm_89 or newer (use Auto/A16 on Ampere)");
+        }
         if (shape.a8 == nullptr) throw std::invalid_argument("linear_fp8: shape has no A8 path");
         use_a8 = true;
         break;

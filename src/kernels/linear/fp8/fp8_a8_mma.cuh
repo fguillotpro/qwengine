@@ -142,6 +142,16 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const std::uint8_t* __restrict__ activation_codes, const float* __restrict__ activation_scales,
     const std::uint8_t* __restrict__ weight_codes, const __nv_bfloat16* __restrict__ weight_scales,
     std::int32_t tokens, Output output, RowPolicy row_policy = {}) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    static_cast<void>(activation_codes);
+    static_cast<void>(activation_scales);
+    static_cast<void>(weight_codes);
+    static_cast<void>(weight_scales);
+    static_cast<void>(tokens);
+    static_cast<void>(output);
+    static_cast<void>(row_policy);
+    __trap();
+#else
     constexpr int TILES_K = Geometry::kInputRows / Schedule::kBlockK;
     constexpr int BM      = Schedule::kBlockTokens;
     constexpr int BN      = Schedule::kBlockRows;
@@ -414,6 +424,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
         emit_rows8<PairRows>(output, row_begin + row_vector * 8, token, values, paired);
     }
+#endif
 }
 
 } // namespace qwengine::kernels::detail

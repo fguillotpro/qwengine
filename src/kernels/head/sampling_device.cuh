@@ -111,7 +111,7 @@ __host__ __device__ __forceinline__ float sampling_uniform(unsigned long long se
     return static_cast<float>(bits) * (1.0f / 16777216.0f);
 }
 
-// qwengine-fast: drafter proposal for one slot over N candidate scores (single thread).
+// Drafter proposal for one slot over N candidate scores (single thread).
 // probs = softmax(scores / (temperature * scale)), then (cut < 1) only the shortest
 // highest-probability set reaching `cut` mass is kept (ties: lower index) and renormalised; the
 // others are 0. Returns the candidate index drawn with uniform u; never a zeroed candidate.

@@ -175,7 +175,8 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks, const VisionPrefillInput* vision);
+                       const PrefillHooks* hooks, const VisionPrefillInput* vision,
+                       bool skip_swa = false);
 
     RuntimeOptions options_;
     ModelConfig config_;
