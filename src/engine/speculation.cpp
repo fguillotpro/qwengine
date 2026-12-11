@@ -141,13 +141,16 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
 
   SpecDecision best{SpecSource::None, 0, 1.0 / step_latency(1)};
   const bool dflash_mode = max_mtp_ > kMaxMtpDrafts;
+  const int kd_auto = dflash_mode ? trim_dflash_width(kmtp) : kmtp;
   // Walk widths in increasing order; a candidate must beat the best by a relative margin, so
   // ties keep the smaller T (and MTP over lookup at equal T).
-  // For DFlash2 (block=7), arbitrate Mtp vs Lookup vs None using the untrimmed full width kmtp
-  // (independent of the realized draft draws d_0..d_{K-1}, preserving exact output distribution),
-  // then apply the causal confidence trim only after DFlash2 wins.
-  for (int k = 1; k <= std::max(kmtp, klook); ++k) {
-    if (k <= kmtp && (!dflash_mode || k == kmtp)) {
+  // For DFlash2 (block=7), all 7 drafts are generated in one fixed-cost parallel forward pass
+  // and T=8 costs only ~20% more than T=4, so avoid shrinking DFlash2 into intermediate widths
+  // (k=1..6) where LMS latency noise traps it below optimal throughput; compare the
+  // confidence-trimmed DFlash2 width (kd_auto) directly against Prompt Lookup (1..klook) and
+  // plain decode.
+  for (int k = 1; k <= std::max(kd_auto, klook); ++k) {
+    if (k <= kd_auto && (!dflash_mode || k == kd_auto)) {
       const double v = value(SpecSource::Mtp, k);
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Mtp, k, v};
     }
@@ -155,10 +158,6 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
       const double v = value(SpecSource::Lookup, k);
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Lookup, k, v};
     }
-  }
-  if (dflash_mode && best.source == SpecSource::Mtp) {
-    best.k = trim_dflash_width(best.k);
-    best.value = value(SpecSource::Mtp, best.k);
   }
   // Probe: one draft more or fewer than the best choice, from its source (from plain decode: the
   // first draft of a source that has one), so that γ keeps being observed. The rounds between
