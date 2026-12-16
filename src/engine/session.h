@@ -37,9 +37,24 @@ namespace qwengine::engine {
 // Minimum distance between snapshots taken at prefill chunk boundaries.
 inline constexpr std::int32_t kSnapshotInterval = 2048;
 
+// Image span metadata carried with a sequence or prefix snapshot so multimodal prefixes never
+// collide when different images share identical placeholder token IDs.
+struct VisionSpan {
+    std::int32_t offset = 0;
+    std::int32_t count  = 0;
+    std::uint64_t hash  = 0;
+    bool operator==(const VisionSpan&) const = default;
+};
+
 // Longest common prefix of two token sequences.
 [[nodiscard]] std::size_t common_prefix(std::span<const std::int32_t> a,
                                         std::span<const std::int32_t> b) noexcept;
+
+// Longest common prefix clamped at the first differing image span.
+[[nodiscard]] std::size_t common_prefix_with_vision(std::span<const std::int32_t> a,
+                                                    std::span<const std::int32_t> b,
+                                                    std::span<const VisionSpan> a_vision,
+                                                    std::span<const VisionSpan> b_vision) noexcept;
 
 // Index of the snapshot to restore (largest position <= min(lcp - 1, prompt_len - 1), position
 // > 0), or nullopt.
@@ -69,11 +84,13 @@ public:
     // diverging requests (subagents, title generation, parallel chats) do not evict a long
     // conversation's KV prefix.
     struct Branch {
-        std::uint64_t id       = 0;
-        std::int32_t position  = 0;
+        std::uint64_t id        = 0;
+        std::int32_t position   = 0;
+        std::int32_t rope_delta = 0;
         io::NgramHistory history{};
         std::uint64_t last_use = 0;
         std::vector<std::int32_t> tokens;
+        std::vector<VisionSpan> vision;
         std::vector<std::uint8_t> data;
     };
 
@@ -96,15 +113,17 @@ public:
     };
 
     struct DiskEntry {
-        std::uint64_t id           = 0;
+        std::uint64_t id             = 0;
         std::filesystem::path path;
-        std::int32_t position      = 0;
+        std::int32_t position        = 0;
+        std::int32_t rope_delta      = 0;
         io::NgramHistory history{};
-        std::uint64_t prefix_hash  = 0;
+        std::uint64_t prefix_hash    = 0;
         std::uint64_t snapshot_bytes = 0;
-        std::uint64_t file_bytes   = 0;
-        std::uint64_t last_use     = 0;
+        std::uint64_t file_bytes     = 0;
+        std::uint64_t last_use       = 0;
         std::vector<std::int32_t> tokens;
+        std::vector<VisionSpan> vision;
     };
 
     // Enables disk-backed persistent prefix caching in `cfg.dir` and indexes any compatible
@@ -116,22 +135,28 @@ public:
 
     // Queries disk cache for the deepest reusable prefix match against `prompt`.
     [[nodiscard]] std::optional<BranchMatch> find_best_disk(
-        std::span<const std::int32_t> prompt) const;
+        std::span<const std::int32_t> prompt,
+        std::span<const VisionSpan> prompt_vision = {}) const;
 
     // Returns true if disk cache already stores a snapshot at exact `position` matching `tokens`.
-    [[nodiscard]] bool has_disk_prefix(std::span<const std::int32_t> tokens,
-                                       std::int32_t position) const;
+    [[nodiscard]] bool has_disk_prefix(std::span<const std::int32_t> tokens, std::int32_t position,
+                                       std::span<const VisionSpan> vision = {}) const;
 
     // Host-only serialization helpers (atomic write + LRU eviction + integrity check).
     bool save_disk_raw(std::int32_t position, const io::NgramHistory& history,
                        std::span<const std::int32_t> tokens,
-                       std::span<const std::uint8_t> payload);
+                       std::span<const std::uint8_t> payload, std::int32_t rope_delta = 0,
+                       std::span<const VisionSpan> vision = {});
     bool load_disk_raw(std::uint64_t disk_id, std::int32_t& out_position,
-                       io::NgramHistory& out_history, std::vector<std::uint8_t>& out_payload);
+                       io::NgramHistory& out_history, std::vector<std::uint8_t>& out_payload,
+                       std::int32_t* out_rope_delta = nullptr,
+                       std::vector<VisionSpan>* out_vision = nullptr);
 
     // GPU-integrated disk save/restore using ModelRuntime::snapshot_full_to / restore_full_from.
-    bool save_disk_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq);
-    std::int32_t restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id);
+    bool save_disk_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
+                          std::span<const VisionSpan> seq_vision = {});
+    std::int32_t restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id,
+                              std::vector<VisionSpan>* out_vision = nullptr);
 
     // Pure query: position that restore_best() would reuse for (lcp, prompt_len), or 0.
     [[nodiscard]] std::int32_t preview_live_reuse(std::size_t lcp, std::size_t prompt_len) const;
@@ -142,17 +167,20 @@ public:
 
     // Queries parked branches for the deepest reusable prefix match against `prompt`.
     [[nodiscard]] std::optional<BranchMatch> find_best_branch(
-        std::span<const std::int32_t> prompt) const;
+        std::span<const std::int32_t> prompt,
+        std::span<const VisionSpan> prompt_vision = {}) const;
 
     // Parks the live runtime state + `seq` into the LRU branch cache before a diverging request
     // overwrites GPU KV/GDN state. If `protect_branch_id != 0`, that branch will not be evicted.
     bool park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
-                     std::uint64_t protect_branch_id = 0);
+                     std::uint64_t protect_branch_id = 0,
+                     std::span<const VisionSpan> seq_vision = {});
 
     // Restores full GPU state from the parked branch with `branch_id`, returning its position (or
     // 0 if not found). Clears stale linear snapshots and records a fresh linear snapshot at that
     // position.
-    std::int32_t restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id);
+    std::int32_t restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id,
+                                std::vector<VisionSpan>* out_vision = nullptr);
 
     // Snapshots the runtime at rt.position() (> 0). Replaces a snapshot at the same position;
     // otherwise uses a free slot (pinned buffer allocated lazily) or evicts the least recently

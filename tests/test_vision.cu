@@ -11,6 +11,7 @@
 #include "kernels/qsa/qsa.h"
 #include "kernels/qsa/rope_freq.h"
 #include "kernels/vision/vision.h"
+#include "serve/anthropic_messages.h"
 #include "serve/cli_common.h"
 #include "serve/openai_chat.h"
 #include "text/image_processor.h"
@@ -439,13 +440,37 @@ void test_openai_image_url_parsing_and_cli() {
     }
     require(got_400, "video_url still rejected with modality_not_supported");
 
+    // Anthropic /v1/messages image blocks (base64 + url)
+    const std::string anthropic_body = R"({
+        "model": "qwen4-35b-a3b",
+        "max_tokens": 64,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBBB"}},
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/a.jpg"}},
+                {"type": "text", "text": "Compare these."}
+            ]
+        }]
+    })";
+    auto areq = serve::parse_anthropic_messages_request(
+        serve::RequestJson::parse(anthropic_body), lim);
+    require(areq.generation.messages.size() == 1, "one anthropic user turn");
+    require(areq.generation.messages[0].content.size() == 3, "three anthropic content parts");
+    require(areq.generation.messages[0].content[0].is_image &&
+                areq.generation.messages[0].content[0].image_url == "data:image/png;base64,BBBB",
+            "anthropic base64 image parsed");
+    require(areq.generation.messages[0].content[1].is_image &&
+                areq.generation.messages[0].content[1].image_url == "https://example.com/a.jpg",
+            "anthropic url image parsed");
+
     // --no-vision CLI flag
     EngineOptions opts;
     require(opts.enable_vision, "vision enabled by default");
     auto no_val = [](const char*) -> const char* { return ""; };
     require(serve::parse_engine_flag("--no-vision", no_val, opts), "--no-vision recognized");
     require(!opts.enable_vision, "--no-vision disables vision");
-    std::cout << "  openai image_url parsing + --no-vision CLI flag ok\n";
+    std::cout << "  openai + anthropic image parsing + --no-vision CLI flag ok\n";
 }
 
 }  // namespace
