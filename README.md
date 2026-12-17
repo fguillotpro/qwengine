@@ -6,7 +6,7 @@
 
 **High-throughput C++20 / CUDA inference engine for Qwen4-35B-A3B (NVFP4) on NVIDIA Blackwell, Ada, Ampere, and DGX Spark GPUs.**
 
-[![Version](https://img.shields.io/badge/Version-2.1-00C853.svg?style=flat-square)](#whats-new)
+[![Version](https://img.shields.io/badge/Version-2.1-00C853.svg?style=flat-square)](https://github.com/satellitedown/qwengine/releases/tag/v2.1)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-13.4+-76B900.svg?style=flat-square&logo=nvidia&logoColor=white)](#supported-gpus)
 [![Architecture](https://img.shields.io/badge/Arch-sm__86_|_sm__89_|_sm__120a_|_sm__121a-111111.svg?style=flat-square)](#supported-gpus)
@@ -16,16 +16,6 @@
 [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Model Quality](#model-quality-abliterated-v3) · [Features](#features) · [Supported GPUs](#supported-gpus) · [Developer Guide](#developer-guide)
 
 </div>
-
----
-
-## What's New
-
-- **~2.5× faster prefill & +35–55% faster decode** — up to **32,034 tok/s** prefill and **1,618 tok/s** decode on a single RTX 5090, **100% lossless** out of the box.
-- **~2× faster startup & lower VRAM** — loads in **~2.1 s** (`2.6 s` ready) with demand-paged KV cache (`--ctx auto`, `-1.32 GiB` startup VRAM at 128K).
-- **Native Vision (`Qwen4-VL`)** — send images/screenshots via OpenAI `image_url` (`--no-vision` to save `0.83 GiB` VRAM on text-only setups).
-- **DMTP & DGX Spark (`GB10`)** — native **DMTP** drafter support (`+8–13%` faster at 256K context) and **DGX Spark (`sm_121a`, `aarch64`)** support.
-- **Agent-ready caching & tool calls** — multi-branch prefix cache, opt-in disk KV cache (`--kv-cache-dir`), and resilient parallel tool-call recovery.
 
 ---
 
