@@ -102,9 +102,11 @@ class StepRunner {
   const uint32_t* ple_ready_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
-  // Separate graph banks for [0]=sampled/penalized and [1]=raw-greedy so switching modes never
-  // forces graph invalidation or re-capture.
-  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2> graphs_{};
+  // Separate graph banks per sequence slot and [0]=sampled/penalized, [1]=raw-greedy so
+  // switching modes or resident slots never forces graph invalidation or re-capture.
+  using GraphBank =
+      std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>;
+  std::vector<GraphBank> slot_graphs_;
 };
 
 }  // namespace qwengine::model

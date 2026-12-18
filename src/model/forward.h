@@ -99,6 +99,7 @@ public:
     Forward& operator=(const Forward&) = delete;
 
     void set_workspace(Workspace& workspace) noexcept { ctx_.ws = &workspace; }
+    void set_state(ModelState& state) noexcept { ctx_.state = &state; }
     void set_ablation(const RuntimeAblation* ablation) noexcept { ctx_.ablation = ablation; }
     // Optional prefill probe: called after stream sync right after attn_gr (kind=0) and mlp_gr (kind=1)
     // with ws.mix BF16 [T][2048] valid on device.

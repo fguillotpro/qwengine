@@ -356,12 +356,22 @@ private:
     std::unique_ptr<model::ModelRuntime> rt_;
     std::unique_ptr<model::StepRunner> runner_;
     std::unique_ptr<engine::SpeculationController> controller_;
-    std::unique_ptr<engine::SessionStore> sessions_;
     struct VisionSpan {
         std::int32_t offset = 0;
         std::int32_t count  = 0;
         std::uint64_t hash  = 0;
     };
+    struct SlotContext {
+        std::vector<std::int32_t> seq;
+        std::vector<VisionSpan> seq_vision;
+        std::unique_ptr<engine::SessionStore> linear;
+        std::uint64_t last_use = 0;
+    };
+    std::unique_ptr<engine::SessionStore> sessions_;
+    engine::SessionStore* active_linear_ = nullptr;
+    std::vector<SlotContext> slot_ctx_;
+    std::int32_t active_engine_slot_ = 0;
+    std::uint64_t slot_clock_        = 0;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
     std::vector<VisionSpan> seq_vision_;
@@ -505,6 +515,7 @@ void Engine::Impl::start_runtime() {
     ro.mtp           = mtp;
     ro.enable_vision = options.enable_vision;
     ro.read_threads  = options.read_threads;
+    ro.slots         = static_cast<std::int32_t>(std::max<std::uint32_t>(1, options.sequence_slots));
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
@@ -534,8 +545,25 @@ void Engine::Impl::start_runtime() {
         snapshot_slots = 32;
     }
     sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
-    if (integrated == 0) {
+    if (integrated == 0 && rt_->slot_count() == 1) {
         sessions_->preallocate(rt_->snapshot_bytes());
+    }
+    active_linear_ = sessions_.get();
+    if (rt_->slot_count() > 1) {
+        slot_ctx_.reserve(static_cast<std::size_t>(rt_->slot_count()));
+        for (std::int32_t i = 0; i < rt_->slot_count(); ++i) {
+            SlotContext sc;
+            sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots);
+            sc.linear->disable_branch_cache();
+            if (integrated == 0 && i == 0) {
+                sc.linear->preallocate(rt_->snapshot_bytes());
+            }
+            slot_ctx_.push_back(std::move(sc));
+        }
+        active_engine_slot_ = 0;
+        active_linear_      = slot_ctx_[0].linear.get();
+        spdlog::info("enabled {} VRAM-resident sequence slots (Tier-0 prefix cache)",
+                     rt_->slot_count());
     }
     std::filesystem::path disk_dir = options.kv_cache_dir;
     if (disk_dir.empty()) {
@@ -627,6 +655,8 @@ void Engine::Impl::run(std::promise<void>* ready) {
         request->fail(std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
     }
+    active_linear_ = nullptr;
+    slot_ctx_.clear();
     sessions_.reset();
     runner_.reset();
     rt_.reset();
@@ -648,8 +678,19 @@ void Engine::Impl::publish_stats() {
     stats                       = local_;
     stats.waiting_requests      = waiting;
     stats.active_request        = is_active;
-    memory.snapshot_occupied    = sessions_->occupied();
-    memory.host_pinned_bytes    = rt_->host_pinned_bytes() + sessions_->pinned_bytes();
+    if (!slot_ctx_.empty()) {
+        std::uint32_t occ  = 0;
+        std::size_t pinned = sessions_->pinned_bytes();
+        for (const auto& sc : slot_ctx_) {
+            occ += sc.linear->occupied();
+            pinned += sc.linear->pinned_bytes();
+        }
+        memory.snapshot_occupied = occ;
+        memory.host_pinned_bytes = rt_->host_pinned_bytes() + pinned;
+    } else {
+        memory.snapshot_occupied = sessions_->occupied();
+        memory.host_pinned_bytes = rt_->host_pinned_bytes() + sessions_->pinned_bytes();
+    }
 }
 
 void Engine::Impl::process(RequestState& rq) {
@@ -711,33 +752,82 @@ void Engine::Impl::process(RequestState& rq) {
     runner_->set_sampling(sampling);
 
     // Session reuse (live linear snapshots + multi-branch RAM + optional disk prefix cache).
-    std::int32_t reused = 0;
-    try {
+    const auto& new_imgs = rq.prompt.images;
+    const auto compute_lcp = [&](const std::vector<std::int32_t>& cur_seq,
+                                 const std::vector<VisionSpan>& cur_vis) -> std::size_t {
+        std::size_t lcp         = engine::common_prefix(cur_seq, prompt);
+        const std::size_t min_i = std::min(cur_vis.size(), new_imgs.size());
+        for (std::size_t i = 0; i < min_i; ++i) {
+            const auto& a        = cur_vis[i];
+            const auto& b        = new_imgs[i];
+            const std::size_t sa = static_cast<std::size_t>(a.offset);
+            const std::size_t sb = static_cast<std::size_t>(b.token_offset);
+            if (sa >= lcp && sb >= lcp) break;
+            if (a.offset != b.token_offset || a.count != b.token_count ||
+                a.hash != b.image.content_hash) {
+                lcp = std::min(lcp, std::min(sa, sb));
+                break;
+            }
+        }
+        if (cur_vis.size() > min_i) {
+            lcp = std::min(lcp, static_cast<std::size_t>(cur_vis[min_i].offset));
+        }
+        if (new_imgs.size() > min_i) {
+            lcp = std::min(lcp, static_cast<std::size_t>(new_imgs[min_i].token_offset));
+        }
+        return lcp;
+    };
+
+    // Tier-0 VRAM slot selection when --slots > 1.
+    if (slot_ctx_.size() > 1) {
+        slot_ctx_[static_cast<std::size_t>(active_engine_slot_)].seq        = std::move(seq_);
+        slot_ctx_[static_cast<std::size_t>(active_engine_slot_)].seq_vision = std::move(seq_vision_);
+        std::int32_t chosen    = -1;
+        std::int32_t best_live = 0;
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            std::size_t lcp         = engine::common_prefix(seq_, prompt);
-            const auto& new_imgs    = rq.prompt.images;
-            const std::size_t min_i = std::min(seq_vision_.size(), new_imgs.size());
-            for (std::size_t i = 0; i < min_i; ++i) {
-                const auto& a        = seq_vision_[i];
-                const auto& b        = new_imgs[i];
-                const std::size_t sa = static_cast<std::size_t>(a.offset);
-                const std::size_t sb = static_cast<std::size_t>(b.token_offset);
-                if (sa >= lcp && sb >= lcp) break;
-                if (a.offset != b.token_offset || a.count != b.token_count ||
-                    a.hash != b.image.content_hash) {
-                    lcp = std::min(lcp, std::min(sa, sb));
+            for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+                const auto& sc            = slot_ctx_[static_cast<std::size_t>(i)];
+                const std::size_t lcp_i   = compute_lcp(sc.seq, sc.seq_vision);
+                const std::int32_t live_i = sc.linear->preview_live_reuse(lcp_i, prompt.size());
+                if (live_i > best_live) {
+                    best_live = live_i;
+                    chosen    = i;
+                }
+            }
+        }
+        if (chosen < 0) {
+            for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+                if (slot_ctx_[static_cast<std::size_t>(i)].seq.empty()) {
+                    chosen = i;
                     break;
                 }
             }
-            if (seq_vision_.size() > min_i) {
-                lcp = std::min(lcp, static_cast<std::size_t>(seq_vision_[min_i].offset));
+        }
+        if (chosen < 0) {
+            chosen = 0;
+            for (std::int32_t i = 1; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+                if (slot_ctx_[static_cast<std::size_t>(i)].last_use <
+                    slot_ctx_[static_cast<std::size_t>(chosen)].last_use) {
+                    chosen = i;
+                }
             }
-            if (new_imgs.size() > min_i) {
-                lcp = std::min(lcp, static_cast<std::size_t>(new_imgs[min_i].token_offset));
-            }
+        }
+        active_engine_slot_ = chosen;
+        rt_->bind_slot(chosen);
+        auto& sc       = slot_ctx_[static_cast<std::size_t>(chosen)];
+        sc.last_use    = ++slot_clock_;
+        seq_           = std::move(sc.seq);
+        seq_vision_    = std::move(sc.seq_vision);
+        active_linear_ = sc.linear.get();
+    }
+
+    std::int32_t reused = 0;
+    try {
+        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
+            const std::size_t lcp      = compute_lcp(seq_, seq_vision_);
             const bool text_only_cache = !rq.prompt.has_vision() && seq_vision_.empty();
             if (text_only_cache) {
-                const std::int32_t live_pos = sessions_->preview_live_reuse(lcp, prompt.size());
+                const std::int32_t live_pos = active_linear_->preview_live_reuse(lcp, prompt.size());
                 const auto branch_match     = sessions_->find_best_branch(prompt);
                 const auto disk_match       = sessions_->find_best_disk(prompt);
                 const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
@@ -746,35 +836,46 @@ void Engine::Impl::process(RequestState& rq) {
                 const bool use_branch       = !use_disk && ram_pos > live_pos;
                 const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
                 // Park the current live session before rewinding/resetting it on a diverging request.
-                if (!seq_.empty() && rt_->position() > 0 &&
-                    (use_disk || use_branch || live_pos < rt_->position())) {
+                // With >1 VRAM-resident slots, only park when evicting a slot (not on a Tier-0 rewind).
+                const bool should_park = (slot_ctx_.size() > 1)
+                                             ? (use_disk || use_branch || live_pos == 0)
+                                             : (use_disk || use_branch || live_pos < rt_->position());
+                if (!seq_.empty() && rt_->position() > 0 && should_park) {
                     sessions_->park_branch(*rt_, seq_, keep_id);
                 }
                 if (use_disk) {
                     reused = sessions_->restore_disk(*rt_, disk_match->id);
+                    if (reused > 0 && active_linear_ != sessions_.get()) {
+                        active_linear_->clear();
+                        active_linear_->take(*rt_);
+                    }
                 }
                 if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
                     reused = sessions_->restore_branch(*rt_, branch_match->id);
+                    if (reused > 0 && active_linear_ != sessions_.get()) {
+                        active_linear_->clear();
+                        active_linear_->take(*rt_);
+                    }
                 }
             }
             if (reused == 0) {
-                reused = sessions_->restore_best(*rt_, lcp, prompt.size());
+                reused = active_linear_->restore_best(*rt_, lcp, prompt.size());
             }
         }
         if (reused == 0) {
             rt_->reset_sequence();
-            sessions_->clear();
+            active_linear_->clear();
         } else {
             ++local_.snapshot_restores;
-            sessions_->drop_above(reused);
-            spdlog::info("reused {} tokens", reused);
+            active_linear_->drop_above(reused);
+            spdlog::info("reused {} tokens (slot {})", reused, active_engine_slot_);
         }
         // Seed the draft-vocabulary supplement from the full prompt so prompt-only IDs can be drafted.
         rt_->reset_dflash_supplement(std::span<const std::int32_t>(prompt));
     } catch (...) {
         seq_.clear();
         seq_vision_.clear();
-        sessions_->clear();
+        active_linear_->clear();
         throw;
     }
     seq_.assign(prompt.begin(), prompt.end());
@@ -851,7 +952,7 @@ void Engine::Impl::process(RequestState& rq) {
         // long prefill are guaranteed to be evicted before prefill finishes. Only taking the tail
         // `slots` boundaries yields the identical final snapshot set while avoiding dozens/hundreds
         // of wasted PCIe D2H copies and GPU stalls (and allowing SWA ring writes to skip earlier chunks).
-        const std::int32_t snap_slots = static_cast<std::int32_t>(sessions_->slots());
+        const std::int32_t snap_slots = static_cast<std::int32_t>(active_linear_->slots());
         const std::int32_t min_snap_pos =
             snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval)
                            : n;
@@ -859,7 +960,7 @@ void Engine::Impl::process(RequestState& rq) {
         hooks.after_chunk = [&](std::int32_t position) {
             if (position < n && position >= min_snap_pos &&
                 position % engine::kSnapshotInterval == 0) {
-                sessions_->take_staged_async(*rt_);
+                active_linear_->take_staged_async(*rt_);
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
@@ -921,7 +1022,7 @@ void Engine::Impl::process(RequestState& rq) {
                 std::remove_if(seq_vision_.begin(), seq_vision_.end(),
                                [&](const VisionSpan& s) { return s.offset > cancelled.position; }),
                 seq_vision_.end());
-            sessions_->drop_above(cancelled.position);
+            active_linear_->drop_above(cancelled.position);
             local_.computed_prefill_tokens += std::uint64_t(cancelled.position - reused);
             result.finish_reason           = FinishReason::Cancelled;
             result.timings.prefill_seconds = seconds_between(t_prefill, Clock::now());
@@ -932,9 +1033,9 @@ void Engine::Impl::process(RequestState& rq) {
         }
         local_.computed_prefill_tokens += std::uint64_t(n - reused);
         if (rt_->options().mtp) {
-            sessions_->take(*rt_);  // MTP first_token writes the MTP indexer ring
+            active_linear_->take(*rt_);  // MTP first_token writes the MTP indexer ring
         } else {
-            sessions_->take_async(*rt_);  // overlap prompt-end D2H copy with first_token()
+            active_linear_->take_async(*rt_);  // overlap prompt-end D2H copy with first_token()
         }
 
         model::StepResult step         = runner_->first_token(n);
@@ -957,7 +1058,7 @@ void Engine::Impl::process(RequestState& rq) {
         int mtp_available = step.mtp_count;
         decision          = feed(std::span<const TokenId>(&anchor, 1));
         // Ensure the prompt-end D2H snapshot finishes before decode steps mutate GDN/PLE state.
-        sessions_->sync_async();
+        active_linear_->sync_async();
 
         const bool lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
                                     options.speculative.backend == SpeculativeBackend::Lookup;
@@ -1088,14 +1189,14 @@ void Engine::Impl::process(RequestState& rq) {
         result.timings.decode_seconds          = seconds_between(t_decode, t_end);
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
         local_.decode_seconds += result.timings.decode_seconds;
-        sessions_->take(*rt_);  // generation end
+        active_linear_->take(*rt_);  // generation end
         if (lookup_enabled && !generated.empty()) {
             lookup_.record_output(generated);
         }
     } catch (...) {
         seq_.clear();
         seq_vision_.clear();
-        sessions_->clear();
+        active_linear_->clear();
         throw;
     }
 

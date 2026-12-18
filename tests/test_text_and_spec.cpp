@@ -71,6 +71,26 @@ void test_reasoning_effort_and_cli() {
         }
         require(threw_zero, "--ctx 0 rejected");
     }
+
+    // --slots N accepts [1,16] (default 1) and rejects 0 / 17.
+    {
+        EngineOptions s_opts;
+        require(s_opts.sequence_slots == 1, "--slots default is 1");
+        const char* four = "4";
+        require(serve::parse_engine_flag("--slots", [&](const char*) { return four; }, s_opts),
+                "parse --slots 4");
+        require(s_opts.sequence_slots == 4, "--slots sets sequence_slots = 4");
+        for (const char* bad : {"0", "17"}) {
+            bool threw = false;
+            try {
+                EngineOptions bad_s;
+                serve::parse_engine_flag("--slots", [&](const char*) { return bad; }, bad_s);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            require(threw, "--slots out-of-range rejected");
+        }
+    }
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 

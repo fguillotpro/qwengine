@@ -51,7 +51,8 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
       mtp_(mtp),
       dflash_(dflash),
       dmtp_(dflash && rt.has_dmtp()),
-      logit_diagnostics_(logit_diagnostics) {
+      logit_diagnostics_(logit_diagnostics),
+      slot_graphs_(static_cast<std::size_t>(std::max<int32_t>(1, rt.slot_count()))) {
     if (mtp_ && dflash_) {
         throw std::invalid_argument("StepRunner: MTP and DFlash2 are mutually exclusive");
     }
@@ -113,8 +114,10 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
 }
 
 void StepRunner::reset_graphs() {
-    for (auto& bank : graphs_) {
-        for (auto& g : bank) g.reset();
+    for (auto& slot_bank : slot_graphs_) {
+        for (auto& bank : slot_bank) {
+            for (auto& g : bank) g.reset();
+        }
     }
 }
 
@@ -132,9 +135,10 @@ void StepRunner::warmup_graphs() {
         widths = {1};
     }
     try {
+        auto& active_graphs = slot_graphs_[static_cast<std::size_t>(rt_.active_slot())];
         for (const bool greedy_mode : {false, true}) {
             raw_greedy_ = greedy_mode;
-            auto& bank  = graphs_[greedy_mode ? 1u : 0u];
+            auto& bank  = active_graphs[greedy_mode ? 1u : 0u];
             for (const int32_t T : widths) {
                 if (T > dims::kMaxGraphWidth || bank[std::size_t(T)]) continue;
                 DecodeGraphDefinition def;
@@ -508,7 +512,8 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->ple_seq        = ple_seq;
     in_host_->rope_delta     = rt_.rope_delta();
 
-    auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
+    auto& graph_slot =
+        slot_graphs_[static_cast<std::size_t>(rt_.active_slot())][raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });

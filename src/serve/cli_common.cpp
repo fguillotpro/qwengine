@@ -150,6 +150,12 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
+    } else if (arg == "--slots") {
+        const std::uint32_t slots = parse_u32(value("--slots"), "slots");
+        if (slots < 1 || slots > 16) {
+            throw std::invalid_argument("--slots must be in [1,16]");
+        }
+        options.sequence_slots = slots;
     } else if (arg == "--kv-cache-dir") {
         options.kv_cache_dir = value("--kv-cache-dir");
     } else if (arg == "--kv-cache-max-gb") {
@@ -203,6 +209,9 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    if (options.sequence_slots < 1 || options.sequence_slots > 16) {
+        throw std::invalid_argument("--slots must be in [1,16]");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -223,6 +232,7 @@ std::string engine_flags_usage() {
            "  --no-vision               disable Qwen4-VL vision encoder (saves ~852 MiB VRAM)\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
+           "  --slots N                 VRAM-resident sequence slots [1,16] (default 1)\n"
            "  --kv-cache-dir PATH       persist KV prefix snapshots on disk across restarts (off by default)\n"
            "  --kv-cache-max-gb N       max disk KV prefix cache size in GiB [1,1024] (default 8)\n"
            "  --device N                CUDA device (default 0)\n"
