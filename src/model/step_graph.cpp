@@ -52,7 +52,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
       dflash_(dflash),
       dmtp_(dflash && rt.has_dmtp()),
       logit_diagnostics_(logit_diagnostics),
-      slot_graphs_(static_cast<std::size_t>(std::max<int32_t>(1, rt.slot_count()))) {
+      step_slots_(static_cast<std::size_t>(std::max<int32_t>(1, rt.slot_count()))) {
     if (mtp_ && dflash_) {
         throw std::invalid_argument("StepRunner: MTP and DFlash2 are mutually exclusive");
     }
@@ -70,35 +70,71 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
             bg_fold_ctas_ = std::max(128, sms - 42);
         }
     }
-    const DevLayout l = dev_layout();
-    dev_              = DeviceBuffer(l.total);
-    dev_.fill(0);
-    auto* b       = static_cast<unsigned char*>(dev_.p);
-    in_dev_       = reinterpret_cast<StepInDev*>(b + l.in);
-    out_dev_      = reinterpret_cast<StepOutDev*>(b + l.out);
-    scratch_      = reinterpret_cast<StepScratch*>(b + l.scratch);
-    dists_        = reinterpret_cast<StepDraftDists*>(b + l.dists);
-    config_dev_   = reinterpret_cast<k::SamplingConfig*>(b + l.config);
-    token_counts_ = reinterpret_cast<int32_t*>(b + l.counts);
-    x_ar_         = reinterpret_cast<float*>(b + l.x_ar);
-    host_         = MappedHostBuffer(align_up(sizeof(StepInDev)) + align_up(sizeof(StepOutDev)) + 64);
-    in_host_      = static_cast<StepInDev*>(host_.data());
-    out_host_     = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.data()) +
-                                              align_up(sizeof(StepInDev)));
-    ple_ready_host_ = reinterpret_cast<volatile uint32_t*>(
-        static_cast<unsigned char*>(host_.data()) + align_up(sizeof(StepInDev)) +
-        align_up(sizeof(StepOutDev)));
-    *ple_ready_host_  = 0u;
-    in_mapped_        = static_cast<const StepInDev*>(host_.device_ptr());
-    out_mapped_       = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
-                                                      align_up(sizeof(StepInDev)));
-    ple_ready_mapped_ = reinterpret_cast<const uint32_t*>(
-        static_cast<unsigned char*>(host_.device_ptr()) + align_up(sizeof(StepInDev)) +
-        align_up(sizeof(StepOutDev)));
+    const DevLayout l         = dev_layout();
+    const std::size_t host_sz = align_up(sizeof(StepInDev)) + align_up(sizeof(StepOutDev)) + 64;
+    for (auto& ss : step_slots_) {
+        ss.dev = DeviceBuffer(l.total);
+        ss.dev.fill(0);
+        ss.host = MappedHostBuffer(host_sz);
+        auto* ple_ready = reinterpret_cast<volatile uint32_t*>(
+            static_cast<unsigned char*>(ss.host.data()) + align_up(sizeof(StepInDev)) +
+            align_up(sizeof(StepOutDev)));
+        *ple_ready = 0u;
+    }
     if (const char* env = std::getenv("QWENGINE_ASYNC_PLE")) {
         async_ple_ = (std::atoi(env) != 0);
     }
-    set_sampling(k::SamplingConfig{});
+    for (int32_t i = 0; i < static_cast<int32_t>(step_slots_.size()); ++i) {
+        active_slot_ = i;
+        bind_slot_ptrs(i);
+        set_sampling(k::SamplingConfig{});
+        step_slots_[static_cast<std::size_t>(i)].raw_greedy = raw_greedy_;
+    }
+    active_slot_ = 0;
+    bind_slot_ptrs(0);
+}
+
+void StepRunner::bind_slot_ptrs(int32_t slot) {
+    const DevLayout l = dev_layout();
+    auto& ss          = step_slots_[static_cast<std::size_t>(slot)];
+    auto* b           = static_cast<unsigned char*>(ss.dev.p);
+    in_dev_           = reinterpret_cast<StepInDev*>(b + l.in);
+    out_dev_          = reinterpret_cast<StepOutDev*>(b + l.out);
+    scratch_          = reinterpret_cast<StepScratch*>(b + l.scratch);
+    dists_            = reinterpret_cast<StepDraftDists*>(b + l.dists);
+    config_dev_       = reinterpret_cast<k::SamplingConfig*>(b + l.config);
+    token_counts_     = reinterpret_cast<int32_t*>(b + l.counts);
+    x_ar_             = reinterpret_cast<float*>(b + l.x_ar);
+    in_host_          = static_cast<StepInDev*>(ss.host.data());
+    out_host_         = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(ss.host.data()) +
+                                                      align_up(sizeof(StepInDev)));
+    ple_ready_host_   = reinterpret_cast<volatile uint32_t*>(
+        static_cast<unsigned char*>(ss.host.data()) + align_up(sizeof(StepInDev)) +
+        align_up(sizeof(StepOutDev)));
+    in_mapped_        = static_cast<const StepInDev*>(ss.host.device_ptr());
+    out_mapped_       = reinterpret_cast<StepOutDev*>(
+        static_cast<unsigned char*>(ss.host.device_ptr()) + align_up(sizeof(StepInDev)));
+    ple_ready_mapped_ = reinterpret_cast<const uint32_t*>(
+        static_cast<unsigned char*>(ss.host.device_ptr()) + align_up(sizeof(StepInDev)) +
+        align_up(sizeof(StepOutDev)));
+    raw_greedy_     = ss.raw_greedy;
+    ple_seq_        = ss.ple_seq;
+    last_mtp_       = ss.last_mtp;
+    last_mtp_count_ = ss.last_mtp_count;
+}
+
+void StepRunner::bind_slot(int32_t slot) {
+    if (slot < 0 || slot >= static_cast<int32_t>(step_slots_.size())) {
+        throw std::out_of_range("StepRunner::bind_slot: slot out of range");
+    }
+    if (slot == active_slot_) return;
+    auto& cur          = step_slots_[static_cast<std::size_t>(active_slot_)];
+    cur.raw_greedy     = raw_greedy_;
+    cur.ple_seq        = ple_seq_;
+    cur.last_mtp       = last_mtp_;
+    cur.last_mtp_count = last_mtp_count_;
+    active_slot_       = slot;
+    bind_slot_ptrs(slot);
 }
 
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
@@ -114,8 +150,8 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
 }
 
 void StepRunner::reset_graphs() {
-    for (auto& slot_bank : slot_graphs_) {
-        for (auto& bank : slot_bank) {
+    for (auto& ss : step_slots_) {
+        for (auto& bank : ss.graphs) {
             for (auto& g : bank) g.reset();
         }
     }
@@ -135,7 +171,7 @@ void StepRunner::warmup_graphs() {
         widths = {1};
     }
     try {
-        auto& active_graphs = slot_graphs_[static_cast<std::size_t>(rt_.active_slot())];
+        auto& active_graphs = step_slots_[static_cast<std::size_t>(active_slot_)].graphs;
         for (const bool greedy_mode : {false, true}) {
             raw_greedy_ = greedy_mode;
             auto& bank  = active_graphs[greedy_mode ? 1u : 0u];
@@ -513,7 +549,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->rope_delta     = rt_.rope_delta();
 
     auto& graph_slot =
-        slot_graphs_[static_cast<std::size_t>(rt_.active_slot())][raw_greedy_ ? 1u : 0u][std::size_t(T)];
+        step_slots_[static_cast<std::size_t>(active_slot_)].graphs[raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {
         DecodeGraphDefinition def;
         def.capture(s, [&] { enqueue_step(T, s, draft); });

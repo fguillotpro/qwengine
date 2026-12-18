@@ -481,10 +481,11 @@ EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput>
 
     const std::size_t need_bytes =
         static_cast<std::size_t>(total_tokens) * dims::kVisionOutHidden * sizeof(__nv_bfloat16);
-    if (vision_embed_buf_.bytes < need_bytes) {
-        vision_embed_buf_ = DeviceBuffer(need_bytes);
+    DeviceBuffer& vbuf = slots_[static_cast<std::size_t>(active_slot_)].vision_embed_buf;
+    if (vbuf.bytes < need_bytes) {
+        vbuf = DeviceBuffer(need_bytes);
     }
-    auto* dev_base = static_cast<__nv_bfloat16*>(vision_embed_buf_.p);
+    auto* dev_base = static_cast<__nv_bfloat16*>(vbuf.p);
     out.embeds     = dev_base;
     out.token_positions.reserve(static_cast<std::size_t>(total_tokens));
 

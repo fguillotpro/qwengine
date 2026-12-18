@@ -105,6 +105,8 @@ struct EngineOptions {
     std::uint32_t snapshots  = 6;
     // VRAM-resident sequence slots (1 = single-sequence default; >1 = Tier-0 VRAM slot cache).
     std::uint32_t sequence_slots = 1;
+    // Max concurrently active interleaved requests (1 = sequential default; >1 = step time-slicing).
+    std::uint32_t max_active     = 1;
     // Optional directory for disk-backed persistent KV prefix cache (empty = disabled).
     std::filesystem::path kv_cache_dir;
     std::uint64_t kv_cache_max_bytes = 8ULL << 30;  // 8 GiB default cap when kv_cache_dir is set

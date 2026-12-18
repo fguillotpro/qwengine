@@ -41,6 +41,7 @@ class StepRunner {
 
   [[nodiscard]] bool mtp() const noexcept { return mtp_; }
   [[nodiscard]] bool dflash() const noexcept { return dflash_; }
+  void bind_slot(int32_t slot);
 
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
@@ -75,6 +76,19 @@ class StepRunner {
                          const float* src_hidden, float* dst_hidden, cudaStream_t s);
   StepResult finish(double seconds, bool draft);
 
+  using GraphBank =
+      std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>;
+  struct StepSlot {
+    DeviceBuffer dev;
+    MappedHostBuffer host;
+    bool raw_greedy = true;
+    uint32_t ple_seq = 0;
+    std::array<int32_t, kStepMaxTokens> last_mtp{};
+    int32_t last_mtp_count = 0;
+    GraphBank graphs{};
+  };
+  void bind_slot_ptrs(int32_t slot);
+
   ModelRuntime& rt_;
   bool use_graphs_;
   bool mtp_;
@@ -85,8 +99,8 @@ class StepRunner {
   bool async_ple_ = true;
   int32_t bg_fold_ctas_ = 128;
   uint32_t ple_seq_ = 0;
-  DeviceBuffer dev_;
-  MappedHostBuffer host_;  // StepInDev, StepOutDev, then async PLE ready sequence flag
+  int32_t active_slot_ = 0;
+  std::vector<StepSlot> step_slots_;
   StepInDev* in_dev_ = nullptr;
   StepOutDev* out_dev_ = nullptr;
   StepScratch* scratch_ = nullptr;
@@ -102,11 +116,6 @@ class StepRunner {
   const uint32_t* ple_ready_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
-  // Separate graph banks per sequence slot and [0]=sampled/penalized, [1]=raw-greedy so
-  // switching modes or resident slots never forces graph invalidation or re-capture.
-  using GraphBank =
-      std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>;
-  std::vector<GraphBank> slot_graphs_;
 };
 
 }  // namespace qwengine::model

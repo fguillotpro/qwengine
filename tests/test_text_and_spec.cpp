@@ -91,6 +91,34 @@ void test_reasoning_effort_and_cli() {
             require(threw, "--slots out-of-range rejected");
         }
     }
+
+    // --slots and --max-active parsing and validation.
+    {
+        EngineOptions ma_opts;
+        const char* ma_argv[] = {"--model-dir", "/tmp/fake", "--slots", "4", "--max-active", "4"};
+        int j = 0;
+        while (j < 6) {
+            std::string_view arg = ma_argv[j++];
+            auto val = [&](const char*) { return ma_argv[j++]; };
+            require(serve::parse_engine_flag(arg, val, ma_opts), "parse --slots/--max-active");
+        }
+        serve::validate_engine_options(ma_opts);
+        require(ma_opts.sequence_slots == 4 && ma_opts.max_active == 4,
+                "parsed sequence_slots=4 max_active=4");
+
+        // --max-active > --slots must fail validation.
+        bool threw_gt = false;
+        try {
+            EngineOptions bad_ma;
+            bad_ma.model_dir      = "/tmp/fake";
+            bad_ma.sequence_slots = 2;
+            bad_ma.max_active     = 3;
+            serve::validate_engine_options(bad_ma);
+        } catch (const std::invalid_argument&) {
+            threw_gt = true;
+        }
+        require(threw_gt, "--max-active > --slots rejected");
+    }
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 
