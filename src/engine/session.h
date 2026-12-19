@@ -181,8 +181,10 @@ public:
     // GPU-integrated disk save/restore using ModelRuntime::snapshot_full_to / restore_full_from.
     bool save_disk_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
                           std::span<const VisionSpan> seq_vision = {});
+    // `live` (default: this store) receives the restored state as its only linear snapshot.
     std::int32_t restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id,
-                              std::vector<VisionSpan>* out_vision = nullptr);
+                              std::vector<VisionSpan>* out_vision = nullptr,
+                              SessionStore* live = nullptr);
 
     // Pure query: position that restore_best() would reuse for (lcp, prompt_len), or 0.
     [[nodiscard]] std::int32_t preview_live_reuse(std::size_t lcp, std::size_t prompt_len) const;
@@ -215,10 +217,12 @@ public:
 
     // Restores full GPU state from the parked branch with `branch_id` (at `target_position`, or
     // the branch's full end position when 0), returning its restored position (or 0 if not found).
-    // Clears stale linear snapshots and records a fresh linear snapshot at that position.
+    // Clears the stale linear snapshots of `live` (default: this store; with several sequence
+    // slots, the slot's own store) and records a fresh one at that position.
     std::int32_t restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id,
                                 std::int32_t target_position = 0,
-                                std::vector<VisionSpan>* out_vision = nullptr);
+                                std::vector<VisionSpan>* out_vision = nullptr,
+                                SessionStore* live = nullptr);
 
     // Snapshots the runtime at rt.position() (> 0). Replaces a snapshot at the same position;
     // otherwise uses a free slot (pinned buffer allocated lazily) or evicts the least recently

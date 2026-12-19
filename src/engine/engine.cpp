@@ -369,6 +369,10 @@ private:
     void start_runtime();
     void process(RequestState& request);
     std::unique_ptr<ActiveRequest> admit_request(std::shared_ptr<RequestState> rq);
+    std::int32_t restore_prefix(engine::SessionStore& linear, const std::vector<std::int32_t>& seq,
+                                const std::vector<engine::VisionSpan>& seq_vision,
+                                const std::vector<std::int32_t>& prompt,
+                                const std::vector<engine::VisionSpan>& prompt_vision);
     bool step_prefill(ActiveRequest& ar, bool other_active);
     bool request_waiting() {
         std::lock_guard lock(mu);
@@ -783,6 +787,47 @@ void Engine::Impl::publish_stats() {
     }
 }
 
+// Restores into the bound slot the deepest reusable prefix of `prompt` (PR #28: vision-aware, no
+// text-only bypass): the slot's live snapshots (`linear`), a parked RAM branch or a disk entry.
+// The slot's current sequence `seq` is parked first when its state is about to be lost. A branch
+// or disk restore becomes the only snapshot of `linear`. Returns the restored position, or 0.
+std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
+                                          const std::vector<std::int32_t>& seq,
+                                          const std::vector<engine::VisionSpan>& seq_vision,
+                                          const std::vector<std::int32_t>& prompt,
+                                          const std::vector<engine::VisionSpan>& prompt_vision) {
+    const std::size_t lcp =
+        engine::common_prefix_with_vision(seq, prompt, seq_vision, prompt_vision);
+    const std::int32_t live_pos = linear.preview_live_reuse(lcp, prompt.size());
+    const auto branch_match     = sessions_->find_best_branch(prompt, prompt_vision);
+    const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
+    const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
+    const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
+    const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
+    const bool use_branch       = !use_disk && ram_pos > live_pos;
+    const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
+    // Park the current live session before rewinding/resetting it on a diverging request.
+    // With >1 VRAM-resident slots, only park when evicting a slot (not on a Tier-0 rewind).
+    const bool should_park = (slot_ctx_.size() > 1)
+                                 ? (use_disk || use_branch || live_pos == 0)
+                                 : (use_disk || use_branch || live_pos < rt_->position());
+    if (!seq.empty() && rt_->position() > 0 && should_park) {
+        sessions_->park_branch(*rt_, seq, keep_id, seq_vision, &linear);
+    }
+    std::int32_t reused = 0;
+    if (use_disk) {
+        reused = sessions_->restore_disk(*rt_, disk_match->id, nullptr, &linear);
+    }
+    if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
+        reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position, nullptr,
+                                           &linear);
+    }
+    if (reused == 0) {
+        reused = linear.restore_best(*rt_, lcp, prompt.size());
+    }
+    return reused;
+}
+
 void Engine::Impl::process(RequestState& rq) {
     struct ScopedPrewarmPause {
         io::PleStore& store;
@@ -898,41 +943,7 @@ void Engine::Impl::process(RequestState& rq) {
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp =
-                engine::common_prefix_with_vision(seq_, prompt, seq_vision_, prompt_vision);
-            const std::int32_t live_pos = active_linear_->preview_live_reuse(lcp, prompt.size());
-            const auto branch_match     = sessions_->find_best_branch(prompt, prompt_vision);
-            const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
-            const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
-            const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
-            const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
-            const bool use_branch       = !use_disk && ram_pos > live_pos;
-            const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
-            // Park the current live session before rewinding/resetting it on a diverging request.
-            // With >1 VRAM-resident slots, only park when evicting a slot (not on a Tier-0 rewind).
-            const bool should_park = (slot_ctx_.size() > 1)
-                                         ? (use_disk || use_branch || live_pos == 0)
-                                         : (use_disk || use_branch || live_pos < rt_->position());
-            if (!seq_.empty() && rt_->position() > 0 && should_park) {
-                sessions_->park_branch(*rt_, seq_, keep_id, seq_vision_, active_linear_);
-            }
-            if (use_disk) {
-                reused = sessions_->restore_disk(*rt_, disk_match->id);
-                if (reused > 0 && active_linear_ != sessions_.get()) {
-                    active_linear_->clear();
-                    active_linear_->take(*rt_);
-                }
-            }
-            if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-                reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position);
-                if (reused > 0 && active_linear_ != sessions_.get()) {
-                    active_linear_->clear();
-                    active_linear_->take(*rt_);
-                }
-            }
-            if (reused == 0) {
-                reused = active_linear_->restore_best(*rt_, lcp, prompt.size());
-            }
+            reused = restore_prefix(*active_linear_, seq_, seq_vision_, prompt, prompt_vision);
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -1508,37 +1519,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
         runner_->bind_slot(chosen);
         runner_->set_sampling(sampling);
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp =
-                engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
-            const std::int32_t live_pos = sc.linear->preview_live_reuse(lcp, prompt.size());
-            const auto branch_match     = sessions_->find_best_branch(prompt, prompt_vision);
-            const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
-            const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
-            const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
-            const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
-            const bool use_branch       = !use_disk && ram_pos > live_pos;
-            const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
-            const bool should_park      = (use_disk || use_branch || live_pos == 0);
-            if (!sc.seq.empty() && rt_->position() > 0 && should_park) {
-                sessions_->park_branch(*rt_, sc.seq, keep_id, sc.seq_vision, sc.linear.get());
-            }
-            if (use_disk) {
-                reused = sessions_->restore_disk(*rt_, disk_match->id);
-                if (reused > 0) {
-                    sc.linear->clear();
-                    sc.linear->take(*rt_);
-                }
-            }
-            if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-                reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position);
-                if (reused > 0) {
-                    sc.linear->clear();
-                    sc.linear->take(*rt_);
-                }
-            }
-            if (reused == 0) {
-                reused = sc.linear->restore_best(*rt_, lcp, prompt.size());
-            }
+            reused = restore_prefix(*sc.linear, sc.seq, sc.seq_vision, prompt, prompt_vision);
         }
         if (reused == 0) {
             rt_->reset_sequence();
