@@ -1634,10 +1634,14 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
         }
 
         // Final prefill chunk + first_token() MUST run atomically (ws.X holds the last row).
-        if (ar.capture_prompt_disk && ar.prefill_pos < ar.n - 1) {
-            const auto prefix_span = std::span<const std::int32_t>(prompt).subspan(
-                std::size_t(ar.prefill_pos), std::size_t((ar.n - 1) - ar.prefill_pos));
-            rt_->prefill(prefix_span, &hooks, prompt[std::size_t(ar.n - 1)], vis_ptr);
+        // An earlier turn may have stopped exactly at n - 1 (its last chunk already saw
+        // prompt[n - 1] as the next token), so the capture only needs the position, not a prefill.
+        if (ar.capture_prompt_disk) {
+            if (ar.prefill_pos < ar.n - 1) {
+                const auto prefix_span = std::span<const std::int32_t>(prompt).subspan(
+                    std::size_t(ar.prefill_pos), std::size_t((ar.n - 1) - ar.prefill_pos));
+                rt_->prefill(prefix_span, &hooks, prompt[std::size_t(ar.n - 1)], vis_ptr);
+            }
             const std::size_t snap_sz = rt_->full_snapshot_bytes(ar.n - 1);
             if (snap_sz > 0) {
                 ar.prompt_disk_payload.resize(snap_sz);
