@@ -388,6 +388,8 @@ private:
         std::vector<std::int32_t> seq;
         std::vector<engine::VisionSpan> seq_vision;
         std::unique_ptr<engine::SessionStore> linear;
+        // This slot's in-context prompt-lookup index while another slot's is loaded in lookup_.
+        text::PromptLookup::ContextIndex lookup_index;
         std::uint64_t last_use = 0;
         bool busy              = false;
     };
@@ -397,6 +399,15 @@ private:
     std::int32_t active_engine_slot_ = 0;
     std::uint64_t slot_clock_        = 0;
     text::PromptLookup lookup_;
+    std::int32_t lookup_slot_ = 0;  // slot whose in-context index lookup_ holds
+    // Loads `slot`'s in-context lookup index into lookup_, parking the current one in its slot, so
+    // interleaved slots neither reset nor re-index it every step. The output history stays shared.
+    void bind_lookup(std::int32_t slot) {
+        if (slot == lookup_slot_ || slot_ctx_.empty()) return;
+        lookup_.swap_context(slot_ctx_[static_cast<std::size_t>(lookup_slot_)].lookup_index);
+        lookup_.swap_context(slot_ctx_[static_cast<std::size_t>(slot)].lookup_index);
+        lookup_slot_ = slot;
+    }
     std::vector<std::int32_t> seq_;
     std::vector<engine::VisionSpan> seq_vision_;
     RuntimeStats local_;
@@ -854,6 +865,7 @@ void Engine::Impl::process(RequestState& rq) {
         active_engine_slot_ = chosen;
         rt_->bind_slot(chosen);
         runner_->bind_slot(chosen);
+        bind_lookup(chosen);
         auto& sc       = slot_ctx_[static_cast<std::size_t>(chosen)];
         sc.last_use    = ++slot_clock_;
         seq_           = std::move(sc.seq);
@@ -1745,6 +1757,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
     active_linear_      = sc.linear.get();
     rt_->bind_slot(ar.slot);
     runner_->bind_slot(ar.slot);
+    bind_lookup(ar.slot);
 
     if (ar.decision.continuation == text::ContinuationAction::ApplyTargetControl) {
         ar.record_timed(ctrl);

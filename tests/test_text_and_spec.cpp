@@ -275,6 +275,66 @@ void test_prompt_lookup_suffix_cache() {
     std::cout << "  prompt_lookup suffix_cache ok\n";
 }
 
+// Two interleaved sequences, each with its own swapped-in context index, get the same
+// proposals and estimates as when each runs alone (no reset or re-index on every switch).
+void test_prompt_lookup_context_swap() {
+    const auto make_seq = [](TokenId base) {
+        std::vector<TokenId> seq;
+        for (int rep = 0; rep < 3; ++rep) {
+            for (TokenId t = 0; t < 40; ++t) seq.push_back(base + (t * 7 + rep) % 40);
+            for (TokenId t = 0; t < 20; ++t) seq.push_back(base + t);
+        }
+        return seq;
+    };
+    const std::vector<TokenId> seq_a = make_seq(1000);
+    const std::vector<TokenId> seq_b = make_seq(5000);
+    struct Round {
+        std::uint32_t n;
+        std::array<TokenId, 8> out;
+        float logp;
+    };
+    const auto round = [](text::PromptLookup& pl, std::span<const TokenId> ctx,
+                          std::span<const TokenId> full) {
+        Round r{};
+        r.n    = pl.propose(ctx, r.out);
+        r.logp = pl.log_probability();
+        // Commit what the sequence really continues with, so the estimates learn.
+        const std::size_t len = std::min<std::size_t>(r.n + 1, full.size() - ctx.size());
+        pl.observe(full.subspan(ctx.size(), len));
+        return r;
+    };
+    text::PromptLookup alone_a, alone_b, shared, naive;
+    for (text::PromptLookup* pl : {&alone_a, &alone_b, &shared, &naive}) {
+        pl->set_history_enabled(false);
+    }
+    text::PromptLookup::ContextIndex parked;  // the index of the sequence not loaded in `shared`
+    std::size_t rounds = 0, proposals = 0, naive_diffs = 0;
+    for (std::size_t len = 30; len < seq_a.size() - 1; len += 3) {
+        const auto ctx_a = std::span<const TokenId>(seq_a).first(len);
+        const auto ctx_b = std::span<const TokenId>(seq_b).first(len);
+        const Round ra   = round(alone_a, ctx_a, seq_a);
+        const Round rb   = round(alone_b, ctx_b, seq_b);
+        const Round sa   = round(shared, ctx_a, seq_a);
+        shared.swap_context(parked);  // park a, load b
+        const Round sb = round(shared, ctx_b, seq_b);
+        shared.swap_context(parked);  // park b, load a
+        require(ra.n == sa.n && rb.n == sb.n, "swapped context: same proposal length");
+        require(std::equal(ra.out.begin(), ra.out.begin() + ra.n, sa.out.begin()) &&
+                    std::equal(rb.out.begin(), rb.out.begin() + rb.n, sb.out.begin()),
+                "swapped context: same proposal");
+        require(ra.logp == sa.logp && rb.logp == sb.logp, "swapped context: same estimate");
+        // Without swapping, alternating sequences resets the index and its estimates every call.
+        const Round na = round(naive, ctx_a, seq_a);
+        round(naive, ctx_b, seq_b);
+        naive_diffs += na.n != ra.n || na.logp != ra.logp;
+        ++rounds;
+        proposals += ra.n > 0;
+    }
+    require(proposals > rounds / 2, "swap test exercises real proposals");
+    require(naive_diffs > 0, "swap test detects a shared, resetting index");
+    std::cout << "  prompt_lookup context swap ok\n";
+}
+
 void test_anthropic_messages_adapter() {
     serve::RequestLimits limits;
     limits.default_max_tokens = 256;
@@ -490,6 +550,7 @@ int main() {
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_prompt_lookup_suffix_cache();
+    test_prompt_lookup_context_swap();
     test_anthropic_messages_adapter();
     test_tool_call_parser_recovery();
     test_qwen4_frontend_if_present();
