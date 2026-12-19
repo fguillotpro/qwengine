@@ -388,7 +388,6 @@ private:
         std::vector<std::int32_t> seq;
         std::vector<engine::VisionSpan> seq_vision;
         std::unique_ptr<engine::SessionStore> linear;
-        std::unique_ptr<engine::SpeculationController> controller;
         std::uint64_t last_use = 0;
         bool busy              = false;
     };
@@ -599,8 +598,6 @@ void Engine::Impl::start_runtime() {
             SlotContext sc;
             sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
             sc.linear->disable_branch_cache();
-            sc.controller = std::make_unique<engine::SpeculationController>(
-                to_mode(options.speculative.backend), max_mtp, max_look);
             if (integrated == 0 && i == 0) {
                 sc.linear->preallocate(rt_->snapshot_bytes());
             }
@@ -1740,7 +1737,9 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
 
 bool Engine::Impl::step_decode(ActiveRequest& ar) {
     auto& sc           = slot_ctx_[static_cast<std::size_t>(ar.slot)];
-    auto& ctrl         = *sc.controller;
+    // One controller for every slot, as in process(): its latency model and acceptance rates
+    // carry over between requests, and a time-sliced step runs alone on the GPU.
+    auto& ctrl         = *controller_;
     RequestState& rq   = *ar.rq;
     active_engine_slot_ = ar.slot;
     active_linear_      = sc.linear.get();
@@ -1876,7 +1875,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
 void Engine::Impl::finish_active(ActiveRequest& ar) {
     auto& sc         = slot_ctx_[static_cast<std::size_t>(ar.slot)];
     RequestState& rq = *ar.rq;
-    ar.record_timed(*sc.controller);
+    ar.record_timed(*controller_);
     const auto t_end                          = Clock::now();
     ar.result.timings.decode_seconds          = seconds_between(ar.t_decode, t_end);
     ar.result.timings.generation_wall_seconds = seconds_between(ar.t_first, t_end);
