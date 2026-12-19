@@ -606,6 +606,15 @@ void Engine::Impl::start_runtime() {
             }
             slot_ctx_.push_back(std::move(sc));
         }
+        // Capture every slot's decode graphs now (warmup_graphs above covered slot 0), so a slot's
+        // first request does not pay the capture (~90 ms) in its first decode steps.
+        for (std::int32_t i = 1; i < rt_->slot_count(); ++i) {
+            rt_->bind_slot(i);
+            runner_->bind_slot(i);
+            runner_->warmup_graphs();
+        }
+        rt_->bind_slot(0);
+        runner_->bind_slot(0);
         active_engine_slot_ = 0;
         active_linear_      = slot_ctx_[0].linear.get();
         spdlog::info("enabled {} VRAM-resident sequence slots (Tier-0 prefix cache, max_active={})",
