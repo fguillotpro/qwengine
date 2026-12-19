@@ -72,6 +72,16 @@ struct PrefillCancelled {
     std::int32_t position = 0;
 };
 
+// Waits for the engine stream. A prefill chunk still running on the GPU reads host staging
+// buffers (PLE rows, inputs) that are shared by all slots, so a time-sliced prefill drains the
+// stream before another slot's step may rewrite them.
+void sync_stream(cudaStream_t stream) {
+    if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+        throw std::runtime_error(std::string("cudaStreamSynchronize failed: ") +
+                                 cudaGetErrorString(err));
+    }
+}
+
 engine::SpeculationMode to_mode(SpeculativeBackend backend) {
     switch (backend) {
     case SpeculativeBackend::None:
@@ -1613,10 +1623,7 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
             const auto span = std::span<const std::int32_t>(prompt).subspan(
                 std::size_t(ar.prefill_pos), std::size_t(next_end - ar.prefill_pos));
             rt_->prefill(span, &hooks, prompt[std::size_t(next_end)], vis_ptr);
-            if (const cudaError_t err = cudaStreamSynchronize(rt_->stream()); err != cudaSuccess) {
-                throw std::runtime_error(std::string("cudaStreamSynchronize failed: ") +
-                                         cudaGetErrorString(err));
-            }
+            sync_stream(rt_->stream());
             sc.linear->sync_async();
             ar.prefill_pos = next_end;
             const double dt = seconds_between(t_turn, Clock::now());
@@ -1646,6 +1653,8 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
             rt_->prefill(tail_span, &hooks, std::nullopt, vis_ptr);
         }
     } catch (const PrefillCancelled& cancelled) {
+        // Earlier chunks of this turn may still be running: drain them before the next slot runs.
+        sync_stream(rt_->stream());
         const double dt = seconds_between(t_turn, Clock::now());
         ar.result.timings.prefill_seconds += dt;
         local_.prefill_seconds += dt;
@@ -1934,10 +1943,18 @@ void Engine::Impl::run_concurrent() {
                 retired = step_decode(ar);
             }
         } catch (...) {
+            // A failed turn may leave work queued on the stream (and a staged snapshot in flight)
+            // that still reads this slot's buffers: drain both before the slot is reused.
+            cudaStreamSynchronize(rt_->stream());
             auto& sc = slot_ctx_[static_cast<std::size_t>(ar.slot)];
             sc.seq.clear();
             sc.seq_vision.clear();
-            sc.linear->clear();
+            try {
+                sc.linear->clear();
+            } catch (const std::exception& error) {
+                spdlog::error("slot {}: dropping snapshots after a failed request: {}", ar.slot,
+                              error.what());
+            }
             sc.busy = false;
             ar.rq->fail(std::current_exception());
             publish_stats();
