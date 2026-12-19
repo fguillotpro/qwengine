@@ -1,6 +1,7 @@
 // Host unit tests for Qwen4 frontend (chat template, tokenizer, reasoning/tool-call output
 // session), speculation controller widths, and CLI option parsing.
 #include "engine/speculation.h"
+#include "model/mrope.h"
 #include "qwengine/types.h"
 #include "serve/anthropic_messages.h"
 #include "serve/cli_common.h"
@@ -10,6 +11,7 @@
 #include "text/prompt_lookup.h"
 #include "text/tool_call_parser.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -483,6 +485,63 @@ void test_tool_call_parser_recovery() {
     std::cout << "  tool-call parser recovery ok\n";
 }
 
+// Snapshot rope_delta bookkeeping: the delta valid at a position counts only images that lie
+// before it, and chaining it chunk by chunk (as prefill does) matches a single scan.
+void test_mrope_delta_tracking() {
+    struct Img {
+        int32_t offset, gh, gw;
+    };
+    // text 10 | image 4x6 (24 tokens) | text 7 | image 3x2 (6 tokens) | text 5.
+    const std::vector<Img> imgs = {{10, 4, 6}, {41, 3, 2}};
+    const int32_t total         = 52;
+    std::vector<int32_t> t(total), h(total), w(total);
+    int32_t st = 0, next = 0;
+    for (const auto& im : imgs) {  // the frontend's construction (text/frontend.cpp)
+        for (int32_t i = st; i < im.offset; ++i) t[i] = h[i] = w[i] = next + (i - st);
+        const int32_t base = next + (im.offset - st);
+        int32_t idx        = im.offset;
+        for (int32_t r = 0; r < im.gh; ++r) {
+            for (int32_t c = 0; c < im.gw; ++c, ++idx) {
+                t[idx] = base;
+                h[idx] = base + r;
+                w[idx] = base + c;
+            }
+        }
+        next = base + std::max({1, im.gh, im.gw});
+        st   = im.offset + im.gh * im.gw;
+    }
+    for (int32_t i = st; i < total; ++i) t[i] = h[i] = w[i] = next + (i - st);
+    const int32_t prompt_delta = next + (total - st) - total;
+
+    auto delta_at = [&](int32_t p) {
+        return model::mrope_next_position(t.data(), h.data(), w.data(), 0, p, 0) - p;
+    };
+    for (int32_t p = 0; p <= 10; ++p) require(delta_at(p) == 0, "mrope delta 0 before image 1");
+    require(delta_at(34) == 6 - 24, "mrope delta after image 1");
+    require(delta_at(41) == 6 - 24, "mrope delta between images");
+    require(delta_at(47) == (6 - 24) + (3 - 6), "mrope delta after image 2");
+    require(delta_at(total) == prompt_delta, "mrope delta at prompt end == frontend delta");
+    // Text after p continues at p + delta(p), exactly where the frontend put it.
+    for (int32_t p : {5, 34, 40, 47, 51}) {
+        require(t[p] == p + delta_at(p), "text position == seq_pos + delta");
+    }
+    // Chunked chaining from any restored snapshot equals the direct scan.
+    for (int32_t chunk : {1, 3, 4, 7, 16, 64}) {
+        for (int32_t start : {0, 8, 12, 34, 44}) {
+            int32_t pos = start, delta = delta_at(start);
+            while (pos < total) {
+                const int32_t end = std::min(total, pos + chunk);
+                delta = model::mrope_next_position(t.data(), h.data(), w.data(), pos, end,
+                                                   pos + delta) -
+                        end;
+                pos = end;
+                require(delta == delta_at(pos), "chained mrope delta");
+            }
+        }
+    }
+    std::cout << "  mrope delta tracking ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +551,7 @@ int main() {
     test_prompt_lookup_suffix_cache();
     test_anthropic_messages_adapter();
     test_tool_call_parser_recovery();
+    test_mrope_delta_tracking();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

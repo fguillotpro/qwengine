@@ -950,7 +950,8 @@ void Engine::Impl::process(RequestState& rq) {
     };
 
     text::OutputDecision decision;
-    std::int32_t prompt_disk_pos = 0;
+    std::int32_t prompt_disk_pos   = 0;
+    std::int32_t prompt_disk_delta = 0;
     io::NgramHistory prompt_disk_hist{};
     std::vector<std::uint8_t> prompt_disk_payload;
     try {
@@ -1016,8 +1017,9 @@ void Engine::Impl::process(RequestState& rq) {
                 if (snap_sz > 0) {
                     prompt_disk_payload.resize(snap_sz);
                     rt_->snapshot_full_to(prompt_disk_payload.data(), n - 1);
-                    prompt_disk_pos  = n - 1;
-                    prompt_disk_hist = rt_->ngram_history();
+                    prompt_disk_pos   = n - 1;
+                    prompt_disk_delta = rt_->rope_delta();
+                    prompt_disk_hist  = rt_->ngram_history();
                 }
                 rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(n - 1), 1),
                              &hooks, std::nullopt, vis_ptr);
@@ -1228,7 +1230,7 @@ void Engine::Impl::process(RequestState& rq) {
         rq.options.execution.allow_prefix_reuse) {
         if (!prompt_disk_payload.empty()) {
             sessions_->save_disk_raw(prompt_disk_pos, prompt_disk_hist, prompt, prompt_disk_payload,
-                                     rq.prompt.mrope_delta, seq_vision_);
+                                     prompt_disk_delta, seq_vision_);
         }
         if (!rq.cancelled.load() && rt_->position() >= n + 256) {
             sessions_->save_disk_branch(*rt_, seq_, seq_vision_);
@@ -1269,7 +1271,8 @@ struct Engine::Impl::ActiveRequest {
     model::VisionPrefillInput vis_prefill;
     bool has_vis_prefill = false;
 
-    std::int32_t prompt_disk_pos = 0;
+    std::int32_t prompt_disk_pos   = 0;
+    std::int32_t prompt_disk_delta = 0;
     io::NgramHistory prompt_disk_hist{};
     std::vector<std::uint8_t> prompt_disk_payload;
 
@@ -1635,8 +1638,9 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
             if (snap_sz > 0) {
                 ar.prompt_disk_payload.resize(snap_sz);
                 rt_->snapshot_full_to(ar.prompt_disk_payload.data(), ar.n - 1);
-                ar.prompt_disk_pos  = ar.n - 1;
-                ar.prompt_disk_hist = rt_->ngram_history();
+                ar.prompt_disk_pos   = ar.n - 1;
+                ar.prompt_disk_delta = rt_->rope_delta();
+                ar.prompt_disk_hist  = rt_->ngram_history();
             }
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(ar.n - 1), 1),
                          &hooks, std::nullopt, vis_ptr);
@@ -1853,7 +1857,7 @@ void Engine::Impl::finish_active(ActiveRequest& ar) {
         rq.options.execution.allow_prefix_reuse) {
         if (!ar.prompt_disk_payload.empty()) {
             sessions_->save_disk_raw(ar.prompt_disk_pos, ar.prompt_disk_hist, rq.prompt.token_ids,
-                                     ar.prompt_disk_payload, rq.prompt.mrope_delta, sc.seq_vision);
+                                     ar.prompt_disk_payload, ar.prompt_disk_delta, sc.seq_vision);
         }
         if (!rq.cancelled.load() && rt_->position() >= ar.n + 256) {
             sessions_->save_disk_branch(*rt_, sc.seq, sc.seq_vision);
