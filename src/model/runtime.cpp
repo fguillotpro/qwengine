@@ -577,7 +577,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     constexpr int32_t kSwaKeepRing = 2048;
     const int32_t swa_keep_from =
         (hooks && hooks->after_chunk)
-            ? std::min(total_end, hooks->min_snapshot_position) - kSwaKeepRing
+            ? std::min(std::max(total_end, hooks->sequence_end), hooks->min_snapshot_position) -
+                  kSwaKeepRing
             : total_end - kSwaKeepRing;
     if (!hooks) {
         CUDA_CHECK(cudaStreamSynchronize(stream_));

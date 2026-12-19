@@ -72,6 +72,12 @@ struct PrefillCancelled {
     std::int32_t position = 0;
 };
 
+// Thrown from the prefill hook of an uncontended time-sliced prefill to hand the engine back to
+// the scheduler at a chunk boundary once another request is waiting.
+struct PrefillYield {
+    std::int32_t position = 0;
+};
+
 // Waits for the engine stream. A prefill chunk still running on the GPU reads host staging
 // buffers (PLE rows, inputs) that are shared by all slots, so a time-sliced prefill drains the
 // stream before another slot's step may rewrite them.
@@ -364,6 +370,10 @@ private:
     void process(RequestState& request);
     std::unique_ptr<ActiveRequest> admit_request(std::shared_ptr<RequestState> rq);
     bool step_prefill(ActiveRequest& ar, bool other_active);
+    bool request_waiting() {
+        std::lock_guard lock(mu);
+        return !queue.empty();
+    }
     bool step_decode(ActiveRequest& ar);
     void finish_active(ActiveRequest& ar);
     void publish_stats();
@@ -1596,44 +1606,57 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
         return true;
     }
 
+    // Without competing work the rest of the prompt runs as one pipelined prefill, exactly as in
+    // process(): no per-chunk stream sync, and the chunk hook hands the engine back to the
+    // scheduler (PrefillYield) only once a new request is waiting. While other requests are
+    // active a turn prefills at most min(chunk, 1024) tokens and drains the stream before the
+    // next slot runs.
+    const bool solo   = !other_active;
     const auto t_turn = Clock::now();
     model::PrefillHooks hooks;
     hooks.min_snapshot_position = ar.min_snap_pos;
-    hooks.after_chunk           = [&](std::int32_t position) {
+    // The drafter SWA skip follows the end of the whole prompt (n - 1 for the disk capture's
+    // first call), however many turns the prefill is split over.
+    hooks.sequence_end = ar.capture_prompt_disk ? ar.n - 1 : ar.n;
+    hooks.after_chunk  = [&](std::int32_t position) {
         if (position < ar.n && position >= ar.min_snap_pos &&
             position % engine::kSnapshotInterval == 0) {
             sc.linear->take_staged_async(*rt_);
         }
         ar.push_progress(position);
         if (rq.cancelled.load() && position < ar.n) throw PrefillCancelled{position};
+        if (solo && position < ar.n && request_waiting()) throw PrefillYield{position};
     };
 
     const model::VisionPrefillInput* vis_ptr = ar.has_vis_prefill ? &ar.vis_prefill : nullptr;
     const std::int32_t turn_budget =
-        other_active ? std::min<std::int32_t>(static_cast<std::int32_t>(options.prefill_chunk), 1024)
-                     : static_cast<std::int32_t>(options.prefill_chunk);
-    const std::int32_t next_end = std::min<std::int32_t>(ar.n, ar.prefill_pos + turn_budget);
+        std::min<std::int32_t>(static_cast<std::int32_t>(options.prefill_chunk), 1024);
+    const std::int32_t next_end =
+        solo ? ar.n : std::min<std::int32_t>(ar.n, ar.prefill_pos + turn_budget);
     const std::int32_t prev_pos = ar.prefill_pos;
+    const auto end_partial_turn = [&](std::int32_t position) {
+        // Drain the stream and any staged snapshot before another slot runs, so it cannot
+        // overwrite the shared host staging buffers or absorb this turn's GPU time.
+        sync_stream(rt_->stream());
+        sc.linear->sync_async();
+        ar.prefill_pos  = position;
+        const double dt = seconds_between(t_turn, Clock::now());
+        ar.result.timings.prefill_seconds += dt;
+        local_.prefill_seconds += dt;
+        local_.computed_prefill_tokens += std::uint64_t(position - prev_pos);
+    };
 
     try {
         if (next_end < ar.n) {
-            // Intermediate prefill chunk: synchronize stream and any staged async snapshot before
-            // yielding so another slot cannot overwrite shared ple_buf_[0] or snapshot_stage_
-            // or absorb this chunk's GPU time into its decode step timing.
             const auto span = std::span<const std::int32_t>(prompt).subspan(
                 std::size_t(ar.prefill_pos), std::size_t(next_end - ar.prefill_pos));
             rt_->prefill(span, &hooks, prompt[std::size_t(next_end)], vis_ptr);
-            sync_stream(rt_->stream());
-            sc.linear->sync_async();
-            ar.prefill_pos = next_end;
-            const double dt = seconds_between(t_turn, Clock::now());
-            ar.result.timings.prefill_seconds += dt;
-            local_.prefill_seconds += dt;
-            local_.computed_prefill_tokens += std::uint64_t(next_end - prev_pos);
+            end_partial_turn(next_end);
             return false;
         }
 
-        // Final prefill chunk + first_token() MUST run atomically (ws.X holds the last row).
+        // Final prefill chunk + first_token() MUST run atomically (ws.X holds the last row); the
+        // hooks never yield at the prompt end.
         // An earlier turn may have stopped exactly at n - 1 (its last chunk already saw
         // prompt[n - 1] as the next token), so the capture only needs the position, not a prefill.
         if (ar.capture_prompt_disk) {
@@ -1656,6 +1679,9 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
                 std::size_t(ar.prefill_pos), std::size_t(ar.n - ar.prefill_pos));
             rt_->prefill(tail_span, &hooks, std::nullopt, vis_ptr);
         }
+    } catch (const PrefillYield& yielded) {
+        end_partial_turn(yielded.position);
+        return false;
     } catch (const PrefillCancelled& cancelled) {
         // Earlier chunks of this turn may still be running: drain them before the next slot runs.
         sync_stream(rt_->stream());
