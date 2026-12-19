@@ -92,7 +92,8 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
             " tools=" + std::to_string(request.generation.tools.size()) +
             " prompt_tokens=" + std::to_string(prepared.prompt_tokens) +
             " max_tokens=" + std::to_string(request.generation.max_tokens) +
-            (request.json_schema ? " json_schema" : ""));
+            (request.json_schema ? " json_schema" : "") +
+            (request.generation.kv_disk_cache ? "" : " kv_disk_cache=off"));
 
     if (!request.stream) {
         GenerationOutcome outcome;

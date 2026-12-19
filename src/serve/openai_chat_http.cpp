@@ -37,7 +37,8 @@ std::string request_summary(const OpenAIChatRequest& request, int prompt_tokens)
            " messages=" + std::to_string(request.generation.messages.size()) +
            " tools=" + std::to_string(request.generation.tools.size()) +
            " prompt_tokens=" + std::to_string(prompt_tokens) +
-           " max_tokens=" + std::to_string(request.generation.max_tokens);
+           " max_tokens=" + std::to_string(request.generation.max_tokens) +
+           (request.generation.kv_disk_cache ? "" : " kv_disk_cache=off");
 }
 
 } // namespace

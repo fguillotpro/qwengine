@@ -198,6 +198,9 @@ struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
+    // false: never write this request's prompt or reply KV to the disk prefix cache
+    // (--kv-cache-dir). RAM/VRAM prefix reuse is unaffected.
+    bool allow_disk_cache                 = true;
     ThinkingControlOptions thinking;
 };
 

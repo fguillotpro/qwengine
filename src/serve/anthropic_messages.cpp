@@ -365,6 +365,8 @@ AnthropicRequest parse_anthropic_messages_request(const RequestJson& body,
         bad_request("max_tokens must be positive", "max_tokens");
     }
     out.generation.max_tokens = max_tokens ? *max_tokens : limits.default_max_tokens;
+    // Strict: a mistyped opt-out is refused, never read as consent to cache on disk.
+    out.generation.kv_disk_cache = optional_bool(body, "kv_disk_cache", true);
     return out;
 }
 

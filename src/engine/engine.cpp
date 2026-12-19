@@ -289,6 +289,13 @@ struct RequestState {
     }
 };
 
+// Every write to --kv-cache-dir (prompt snapshot and reply branch, serial and scheduled paths)
+// goes through this predicate: a request that opted out never reaches the disk.
+bool may_write_disk_cache(bool disk_cache_enabled, const RequestState& rq) {
+    return disk_cache_enabled && rq.prompt.allow_prefix_reuse &&
+           rq.options.execution.allow_prefix_reuse && rq.options.execution.allow_disk_cache;
+}
+
 // ---------------------------------------------------------------------------------------------
 // PreparedPrompt
 
@@ -975,8 +982,7 @@ void Engine::Impl::process(RequestState& rq) {
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
         const bool capture_prompt_disk =
-            sessions_->disk_cache_enabled() && rq.prompt.allow_prefix_reuse &&
-            rq.options.execution.allow_prefix_reuse && (n - 1) >= 256 && reused < (n - 1) &&
+            may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 256 && reused < (n - 1) &&
             !sessions_->has_disk_prefix(prompt, n - 1, seq_vision_);
         try {
             model::EncodedVisionBatch encoded_vision;
@@ -1224,8 +1230,7 @@ void Engine::Impl::process(RequestState& rq) {
     rq.finish(std::move(result));
 
     // Persist KV prefix snapshots to disk AFTER delivering the complete reply (zero decode cost).
-    if (sessions_->disk_cache_enabled() && rq.prompt.allow_prefix_reuse &&
-        rq.options.execution.allow_prefix_reuse) {
+    if (may_write_disk_cache(sessions_->disk_cache_enabled(), rq)) {
         if (!prompt_disk_payload.empty()) {
             sessions_->save_disk_raw(prompt_disk_pos, prompt_disk_hist, prompt, prompt_disk_payload,
                                      rq.prompt.mrope_delta, seq_vision_);
@@ -1536,8 +1541,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     ar->min_snap_pos =
         snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval) : n;
     ar->capture_prompt_disk =
-        sessions_->disk_cache_enabled() && rq.prompt.allow_prefix_reuse &&
-        rq.options.execution.allow_prefix_reuse && (n - 1) >= 256 && reused < (n - 1) &&
+        may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 256 && reused < (n - 1) &&
         !sessions_->has_disk_prefix(prompt, n - 1, sc.seq_vision);
     ar->lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
                          options.speculative.backend == SpeculativeBackend::Lookup;
@@ -1849,8 +1853,7 @@ void Engine::Impl::finish_active(ActiveRequest& ar) {
     publish_stats();
     rq.finish(std::move(ar.result));
 
-    if (sessions_->disk_cache_enabled() && rq.prompt.allow_prefix_reuse &&
-        rq.options.execution.allow_prefix_reuse) {
+    if (may_write_disk_cache(sessions_->disk_cache_enabled(), rq)) {
         if (!ar.prompt_disk_payload.empty()) {
             sessions_->save_disk_raw(ar.prompt_disk_pos, ar.prompt_disk_hist, rq.prompt.token_ids,
                                      ar.prompt_disk_payload, rq.prompt.mrope_delta, sc.seq_vision);

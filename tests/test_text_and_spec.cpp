@@ -4,6 +4,8 @@
 #include "qwengine/types.h"
 #include "serve/anthropic_messages.h"
 #include "serve/cli_common.h"
+#include "serve/openai_chat.h"
+#include "serve/serve_options.h"
 #include "serve/translate.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
@@ -483,6 +485,69 @@ void test_tool_call_parser_recovery() {
     std::cout << "  tool-call parser recovery ok\n";
 }
 
+// A request can forbid writing its KV to --kv-cache-dir; RAM/VRAM prefix reuse stays on.
+// A mistyped opt-out must be refused, never read as "cache it".
+void test_kv_disk_cache_opt_out() {
+    serve::RequestLimits limits;
+    limits.default_max_tokens = 64;
+    const serve::ServeOptions server{};
+    const auto options_for = [&](const serve::GenerationRequest& generation) {
+        const auto semantics = serve::resolve_prompt_semantics(generation, server);
+        return serve::to_request_options(generation, server, semantics);
+    };
+    const auto refused = [](auto&& parse) {
+        try {
+            parse();
+        } catch (const serve::ApiException&) {
+            return true;
+        }
+        return false;
+    };
+    const std::string openai_base = R"("model":"m","messages":[{"role":"user","content":"hi"}])";
+    const std::string anthropic_base = R"("model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}])";
+
+    for (const std::string& extra : {std::string(), std::string(R"(,"kv_disk_cache":null)"),
+                                     std::string(R"(,"kv_disk_cache":true)")}) {
+        const auto oa = serve::parse_chat_completion_request(
+            serve::RequestJson::parse("{" + openai_base + extra + "}"), limits);
+        require(oa.generation.kv_disk_cache, "openai: disk cache allowed by default");
+        const auto opts = options_for(oa.generation);
+        require(opts.execution.allow_disk_cache && opts.execution.allow_prefix_reuse,
+                "openai: default keeps disk cache and prefix reuse");
+        const auto an = serve::parse_anthropic_messages_request(
+            serve::RequestJson::parse("{" + anthropic_base + extra + "}"), limits);
+        require(an.generation.kv_disk_cache, "anthropic: disk cache allowed by default");
+    }
+
+    const auto oa = serve::parse_chat_completion_request(
+        serve::RequestJson::parse("{" + openai_base + R"(,"kv_disk_cache":false})"), limits);
+    require(!oa.generation.kv_disk_cache, "openai: kv_disk_cache=false parsed");
+    const auto oa_opts = options_for(oa.generation);
+    require(!oa_opts.execution.allow_disk_cache, "openai: opt-out reaches the engine");
+    require(oa_opts.execution.allow_prefix_reuse, "openai: opt-out keeps RAM prefix reuse");
+
+    const auto an = serve::parse_anthropic_messages_request(
+        serve::RequestJson::parse("{" + anthropic_base + R"(,"kv_disk_cache":false})"), limits);
+    require(!an.generation.kv_disk_cache, "anthropic: kv_disk_cache=false parsed");
+    require(!options_for(an.generation).execution.allow_disk_cache,
+            "anthropic: opt-out reaches the engine");
+
+    for (const char* bad : {R"("false")", "0", "{}"}) {
+        const std::string tail = std::string(R"(,"kv_disk_cache":)") + bad + "}";
+        require(refused([&] {
+                    serve::parse_chat_completion_request(
+                        serve::RequestJson::parse("{" + openai_base + tail), limits);
+                }),
+                "openai: mistyped kv_disk_cache refused");
+        require(refused([&] {
+                    serve::parse_anthropic_messages_request(
+                        serve::RequestJson::parse("{" + anthropic_base + tail), limits);
+                }),
+                "anthropic: mistyped kv_disk_cache refused");
+    }
+    std::cout << "  kv_disk_cache per-request opt-out ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -491,6 +556,7 @@ int main() {
     test_speculation_controller();
     test_prompt_lookup_suffix_cache();
     test_anthropic_messages_adapter();
+    test_kv_disk_cache_opt_out();
     test_tool_call_parser_recovery();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
