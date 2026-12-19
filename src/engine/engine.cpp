@@ -473,9 +473,11 @@ EngineOptions resolve_initial_options(EngineOptions options) {
         ro.kv                    = to_qsa_kv(options.kv_cache);
         ro.dense_bf16            = options.dense_bf16;
         ro.mtp                   = mtp;
+        ro.slots = static_cast<std::int32_t>(std::max<std::uint32_t>(1, options.sequence_slots));
         options.max_context = static_cast<std::uint32_t>(
             model::ModelRuntime::resolve_auto_context(ro, cfg.max_positions));
-        spdlog::info("engine: --ctx auto selected {} tokens", options.max_context);
+        spdlog::info("engine: --ctx auto selected {} tokens ({} slot(s) at full context)",
+                     options.max_context, ro.slots);
     }
     if (options.max_context >
         std::uint32_t(std::numeric_limits<std::int32_t>::max() -
@@ -623,6 +625,25 @@ void Engine::Impl::start_runtime() {
         }
         rt_->bind_slot(0);
         runner_->bind_slot(0);
+        // Each slot's KV grows on demand (VMM) up to --ctx; a request whose growth finds no VRAM
+        // fails. --ctx auto budgets every slot at full context; warn when an explicit --ctx
+        // does not.
+        if (rt_->state().is_vmm()) {
+            std::size_t free_now = 0, total_now = 0;
+            cudaMemGetInfo(&free_now, &total_now);
+            const std::size_t grow =
+                (rt_->state().bytes() - rt_->state().mapped_bytes()) *
+                static_cast<std::size_t>(rt_->slot_count());
+            if (grow > free_now) {
+                constexpr double kGiB = double(1ull << 30);
+                spdlog::warn(
+                    "{} slots at --ctx {} need up to {:.1f} GiB more state but {:.1f} GiB is "
+                    "free: concurrent long contexts can fail to grow (use --ctx auto or a smaller "
+                    "--ctx to budget every slot at full context)",
+                    rt_->slot_count(), options.max_context, double(grow) / kGiB,
+                    double(free_now) / kGiB);
+            }
+        }
         active_engine_slot_ = 0;
         active_linear_      = slot_ctx_[0].linear.get();
         spdlog::info("enabled {} VRAM-resident sequence slots (Tier-0 prefix cache, max_active={})",

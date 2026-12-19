@@ -68,8 +68,10 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
         wsopt.dense_bf16 = options.dense_bf16;
         wsopt.has_dflash = has_dflash;
         wsopt.has_loop   = has_loop;
+        // Every sequence slot may grow to the full context (one shared workspace).
         const std::uint64_t need =
-            fixed_est + extra_reserve + ModelState::device_bytes(sopt) +
+            fixed_est + extra_reserve +
+            ModelState::device_bytes(sopt) * std::uint64_t(std::max<int32_t>(1, options.slots)) +
             WorkspaceBuffer::device_bytes(wsopt);
         return need <= free_vram;
     };
