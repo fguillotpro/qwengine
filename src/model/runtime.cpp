@@ -48,9 +48,11 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
     const std::uint64_t draft_est =
         (has_mtp || (has_dflash && options.dflash_use_draft_head)) ? (100ull << 20) : 0;
     const std::uint64_t loop_est = has_loop ? (128ull << 20) : 0;
+    // The ViT encoder (~852 MiB BF16) loads whenever vision is enabled and the weights exist.
+    const std::uint64_t vision_est = options.enable_vision ? (900ull << 20) : 0;
     constexpr std::uint64_t kAutoHeadroom = 768ull << 20;
-    const std::uint64_t fixed_est =
-        experts_est + dense_est + dflash_est + draft_est + loop_est + kAutoHeadroom;
+    const std::uint64_t fixed_est = experts_est + dense_est + dflash_est + draft_est + loop_est +
+                                    vision_est + kAutoHeadroom;
     const std::uint64_t embed_bytes =
         std::uint64_t(dims::kVocab) * std::uint64_t(dims::kHidden) * sizeof(__nv_bfloat16);
 

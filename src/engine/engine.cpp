@@ -478,6 +478,7 @@ EngineOptions resolve_initial_options(EngineOptions options) {
         ro.dense_bf16            = options.dense_bf16;
         ro.mtp                   = mtp;
         ro.slots = static_cast<std::int32_t>(std::max<std::uint32_t>(1, options.sequence_slots));
+        ro.enable_vision         = options.enable_vision;
         options.max_context = static_cast<std::uint32_t>(
             model::ModelRuntime::resolve_auto_context(ro, cfg.max_positions));
         spdlog::info("engine: --ctx auto selected {} tokens ({} slot(s) at full context)",
