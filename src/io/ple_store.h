@@ -133,6 +133,8 @@ private:
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
+    // Address of n-gram row `row` (mapped file or resident INT4 table).
+    const std::uint8_t* row_address(std::uint64_t row) const noexcept;
     void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                       std::size_t end) const noexcept;
     void run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
@@ -160,6 +162,7 @@ private:
     std::uint8_t* job_staging_            = nullptr;
     std::size_t job_total_                = 0;
     std::size_t job_chunk_                = 64;
+    std::atomic<std::size_t> job_advise_next_{0};
     std::atomic<std::size_t> job_next_{0};
     std::atomic<std::size_t> job_done_{0};
     std::atomic<std::size_t> workers_left_{0};

@@ -31,6 +31,9 @@ void* map_read(int fd, std::size_t len);
 void unmap(void* addr, std::size_t len) noexcept;
 // Random-access hint for a mapping (no-op where unsupported).
 void advise_random(void* addr, std::size_t len) noexcept;
+// Starts asynchronous page-cache reads of the file pages behind mapped bytes [addr, addr + len)
+// (madvise MADV_WILLNEED on the enclosing pages; no-op where unsupported).
+void advise_willneed_mapped(const void* addr, std::size_t len) noexcept;
 // Fast sampled residency check (Linux mincore): true if >= 90% of sampled pages are already in
 // OS page cache (false when cold or unsupported).
 bool mapping_mostly_resident(void* addr, std::size_t len) noexcept;

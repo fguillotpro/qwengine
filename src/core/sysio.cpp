@@ -119,6 +119,8 @@ void unmap(void* addr, std::size_t) noexcept {
 
 void advise_random(void*, std::size_t) noexcept {}
 
+void advise_willneed_mapped(const void*, std::size_t) noexcept {}
+
 bool mapping_mostly_resident(void*, std::size_t) noexcept { return false; }
 
 void* alloc_aligned_region(std::size_t bytes, std::size_t align) {
@@ -213,6 +215,15 @@ void unmap(void* addr, std::size_t len) noexcept {
 }
 
 void advise_random(void* addr, std::size_t len) noexcept { (void)::madvise(addr, len, MADV_RANDOM); }
+
+void advise_willneed_mapped(const void* addr, std::size_t len) noexcept {
+    if (addr == nullptr || len == 0) return;
+    static const std::uintptr_t ps = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const std::uintptr_t a     = reinterpret_cast<std::uintptr_t>(addr);
+    const std::uintptr_t begin = a & ~(ps - 1);
+    const std::uintptr_t end   = (a + len + ps - 1) & ~(ps - 1);
+    (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_WILLNEED);
+}
 
 bool mapping_mostly_resident(void* addr, std::size_t len) noexcept {
 #if defined(__linux__)
