@@ -1295,7 +1295,10 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
         const uint4* dp = down + (static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid;
         const uint4 d   = l2::ld_stream<l2::Evict::first>(dp, pol_first);
         __syncwarp();
+        // On SM86 this discard produced NaN logits with 64- and 512-token prefill chunks.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 860
         if ((tid & 7) == 0) l2::discard_line(dp);
+#endif
         const float wk = wts[static_cast<std::size_t>(t) * kTopK + k];
         acc[0] = fmaf(bf_lo(d.x), wk, acc[0]);
         acc[1] = fmaf(bf_hi(d.x), wk, acc[1]);
