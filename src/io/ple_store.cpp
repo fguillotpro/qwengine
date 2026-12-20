@@ -466,28 +466,28 @@ void PleStore::stop_gather_pool() {
     workers_.clear();
 }
 
+const std::uint8_t* PleStore::row_address(std::uint64_t row) const noexcept {
+    const std::uint64_t sr = params_.shard_rows;
+#if defined(__SIZEOF_INT128__)
+    std::uint64_t shard =
+        static_cast<std::uint64_t>((static_cast<unsigned __int128>(row) * shard_rcp_) >> 64);
+    std::uint64_t local = row - shard * sr;
+    if (local >= sr) {
+        ++shard;
+        local -= sr;
+    }
+#else
+    const std::uint64_t shard = row / sr;
+    const std::uint64_t local = row - shard * sr;
+#endif
+    return shard_base_[static_cast<std::size_t>(shard)] + local * row_bytes_;
+}
+
 void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                             std::size_t end) const noexcept {
     constexpr std::size_t kPrefetchAhead = 8;
-    const std::uint64_t sr               = params_.shard_rows;
-    const std::uint64_t rcp              = shard_rcp_;
     const std::size_t rb                 = row_bytes_;
-    const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* {
-        const std::uint64_t row = ids[i];
-#if defined(__SIZEOF_INT128__)
-        std::uint64_t shard =
-            static_cast<std::uint64_t>((static_cast<unsigned __int128>(row) * rcp) >> 64);
-        std::uint64_t local = row - shard * sr;
-        if (local >= sr) {
-            ++shard;
-            local -= sr;
-        }
-#else
-        const std::uint64_t shard = row / sr;
-        const std::uint64_t local = row - shard * sr;
-#endif
-        return shard_base_[static_cast<std::size_t>(shard)] + local * rb;
-    };
+    const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* { return row_address(ids[i]); };
     const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
     for (std::size_t i = begin; i < pre_end; ++i) {
         const std::uint8_t* p = row_ptr(i);
@@ -506,6 +506,22 @@ void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std
 
 void PleStore::run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
                               std::size_t chunk) noexcept {
+    // A row of the mapped file outside the page cache faults in the copy below and waits for its
+    // own disk read, one at a time per thread. Start the reads of every row first (4-row slices
+    // shared by all threads) so the copies wait on reads already in flight together. The resident
+    // INT4 table (no file mappings) is in RAM already.
+    if (!mappings_.empty()) {
+        constexpr std::size_t kAdviseChunk = 4;
+        for (;;) {
+            const std::size_t begin =
+                job_advise_next_.fetch_add(kAdviseChunk, std::memory_order_relaxed);
+            if (begin >= total) break;
+            const std::size_t end = std::min(begin + kAdviseChunk, total);
+            for (std::size_t i = begin; i < end; ++i) {
+                sys::advise_willneed_mapped(row_address(ids[i]), row_bytes_);
+            }
+        }
+    }
     for (;;) {
         const std::size_t begin = job_next_.fetch_add(chunk, std::memory_order_relaxed);
         if (begin >= total) return;
@@ -540,6 +556,7 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
         job_staging_ = staging;
         job_total_   = n;
         job_chunk_   = 8;
+        job_advise_next_.store(0, std::memory_order_relaxed);
         job_next_.store(0, std::memory_order_relaxed);
         job_done_.store(0, std::memory_order_relaxed);
         workers_left_.store(workers_.size(), std::memory_order_release);
@@ -594,6 +611,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
             job_staging_ = staging;
             job_total_   = n;
             job_chunk_   = chunk;
+            job_advise_next_.store(0, std::memory_order_relaxed);
             job_next_.store(0, std::memory_order_relaxed);
             job_done_.store(0, std::memory_order_relaxed);
             workers_left_.store(workers_.size(), std::memory_order_release);
@@ -610,6 +628,13 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
 #endif
         }
     } else {
+        // Start every row's page-cache read before the first copy blocks on one (rows of the
+        // mapped file; the resident INT4 table needs none).
+        if (!mappings_.empty()) {
+            for (std::size_t i = 0; i < n; ++i) {
+                sys::advise_willneed_mapped(row_address(ids[i]), row_bytes_);
+            }
+        }
         gather_slice(ids, staging, 0, n);
     }
     lookups_ += n;
