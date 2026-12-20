@@ -13,6 +13,8 @@
 //   X  += out
 // All norms use eps 1e-6 with FP32 effective multipliers (1+w). The conv state is the last 9 c
 // vectors, BF16 [9][8192] oldest first (zero at sequence start).
+#include "kernels/common/batch.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -80,5 +82,36 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
 // read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
               const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream);
+
+// ---------------------------------------------------------------------------------------------
+// Batched (multi-sequence) entry points; see kernels/common/batch.h. B sequences x W rows
+// (1 <= W <= kMaxBatchWidth), row r = b*W + j. X, K, V, E, c_record and `tokens` use the row
+// layout of the single-sequence calls with T = B*W. `conv_states[s]` is slot s's PLE conv state
+// (ModelState::ple_conv_state()); `seqs` (device, B entries) picks each sequence's slot. Every
+// active sequence gets exactly the single-sequence result for T = W on its own conv state.
+// ---------------------------------------------------------------------------------------------
+
+// ple_gather_dequant per sequence: row j of sequence b hashes tokens[b*W + j] with its two
+// predecessors, rows j < 2 taking them from history[2b] (prev1) and history[2b + 1] (prev2)
+// (device int32 [B][2], indexed by batch entry). Padding entries (valid == 0) get zero rows.
+void ple_gather_dequant_batched(const PleDeviceTable& table, const std::int32_t* tokens,
+                                const std::int32_t* history, const BatchSeq* seqs, std::int32_t B,
+                                std::int32_t W, __nv_bfloat16* E, cudaStream_t stream);
+
+// ple_mix per sequence (workspace: ple_mix_workspace_bytes(B * W)). commit_state == true commits
+// all W rows of every active sequence to its conv state (decode, W = 1); false leaves the states
+// for ple_fold_batched (verify). Padding entries leave their X rows unchanged.
+void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* const* conv_states,
+                     const BatchSeq* seqs, std::int32_t B, std::int32_t W,
+                     __nv_bfloat16* c_record, bool commit_state, void* workspace,
+                     std::size_t workspace_bytes, cudaStream_t stream);
+
+// ple_fold per sequence: conv_states[slot_b] = last 9 of (state || c_record rows b*W .. b*W+n-1)
+// with n = clamp(n_commit[b * n_commit_stride], 0, W) read from device memory.
+void ple_fold_batched(__nv_bfloat16* const* conv_states, const BatchSeq* seqs,
+                      const __nv_bfloat16* c_record, const std::int32_t* n_commit,
+                      std::int32_t n_commit_stride, std::int32_t B, std::int32_t W,
+                      cudaStream_t stream);
 
 } // namespace qwengine::kernels

@@ -4,6 +4,7 @@ add_library(qwengine_kernels_head STATIC
   mtp_round.cu
   sampling.cu
   speculative_round.cu
+  speculative_batched.cu
 )
 qwengine_cuda_target(qwengine_kernels_head)
 qwengine_internal_includes(qwengine_kernels_head)

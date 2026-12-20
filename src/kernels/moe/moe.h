@@ -64,6 +64,34 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream);
 
+// ------------------------------------------------------------------------------ expert-grouped
+// Batched verify steps of up to 64 rows (CUDA-graph capturable, deterministic, PDL-capable). The
+// router CTA sorts the T x 8 routing slots by expert into work items of <= 8 slots; moe_up and
+// moe_down then read each used expert's weights once per item instead of once per 8-row chunk.
+// Every row's idx, wts, act and X update are bitwise those of the decode kernels above.
+
+inline constexpr std::int32_t kMoeGroupedMaxTokens = 64;
+
+struct MoeGroupedWorkspace {
+    std::int32_t* idx     = nullptr;  // [64][8]
+    float* wts            = nullptr;  // [64][8]
+    std::int32_t* pairs   = nullptr;  // [64 * 8] slot ids (t * 8 + k), sorted by expert then slot
+    std::int32_t* items   = nullptr;  // [64 * 8] expert | first pair << 8 | count << 20
+    std::int32_t* n_items = nullptr;  // [1]
+    __nv_bfloat16* act    = nullptr;  // [64 * 8][512] by slot
+};
+
+std::size_t moe_grouped_workspace_bytes();
+MoeGroupedWorkspace make_moe_grouped_workspace(void* base);  // 256-byte aligned
+
+void moe_route_grouped(const float* router_logits, std::int32_t router_ld, std::int32_t T,
+                       const MoeGroupedWorkspace& ws, cudaStream_t stream);
+void moe_up_grouped(const __nv_bfloat16* x, std::int32_t T, const Nvfp4Experts& experts,
+                    const MoeGroupedWorkspace& ws, cudaStream_t stream);
+void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
+                              const MoeGroupedWorkspace& ws, const float* y_shared,
+                              const float* inj, float* X, bool pdl, cudaStream_t stream);
+
 // ------------------------------------------------------------------------------------- prefill
 // Prefill (eager, any T >= 1): expert-grouped BF16 tensor-core GEMMs over on-the-fly decoded NVFP4.
 

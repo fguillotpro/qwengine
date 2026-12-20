@@ -16,6 +16,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -217,21 +218,10 @@ __device__ __forceinline__ std::uint64_t slot_mask(int e, int lo, int hi) {
 // --------------------------------------------------------------------------------------- router
 // One warp per token: FP32 softmax over 256 logits, top-8 (ties -> lower id), renormalize.
 
-__global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __restrict__ logits,
-                                                              std::int32_t ld, std::int32_t M,
-                                                              std::int32_t* __restrict__ idx,
-                                                              float* __restrict__ wts) {
-    // moe_up_decode waits on pdl_wait() before touching idx, so triggering early lets its CTAs
-    // schedule onto SMs while router_gemv completes and top-8/softmax runs.
-    // Softmax is strictly monotone and top-8 weights are renormalized, so selecting top-8 on raw
-    // logits first cancels the full-256 denominator and cuts 256 expf calls down to 8 in parallel.
-    pdl_trigger();
-    const int t    = static_cast<int>(blockIdx.x);
-    const int lane = static_cast<int>(threadIdx.x);
-    pdl_wait();
-    if (t >= M) return;
-    const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(t) * ld;
-
+// Top-8 of one token's router logits (ties -> lower id) and their renormalized softmax weights:
+// lane k < 8 returns selection k. Shared by the decode and the expert-grouped router.
+__device__ __forceinline__ void route_token_top8(const float* row, int lane, int& sel_e,
+                                                 float& sel_w) {
     std::uint64_t keys[8];
     std::uint64_t my_best = 0ull;
 #pragma unroll
@@ -271,15 +261,39 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
         }
     }
 
+    sel_e = my_sel_e;
+    sel_w = 0.0f;
     if (lane < TOPK) {
         const float w_raw = expf(my_sel_v - vmax);
         float wsum        = w_raw;
         wsum += __shfl_xor_sync(0xffu, wsum, 4);
         wsum += __shfl_xor_sync(0xffu, wsum, 2);
         wsum += __shfl_xor_sync(0xffu, wsum, 1);
-        const float inv_w    = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
-        idx[t * TOPK + lane] = my_sel_e;
-        wts[t * TOPK + lane] = w_raw * inv_w;
+        const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+        sel_w             = w_raw * inv_w;
+    }
+}
+
+__global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __restrict__ logits,
+                                                              std::int32_t ld, std::int32_t M,
+                                                              std::int32_t* __restrict__ idx,
+                                                              float* __restrict__ wts) {
+    // moe_up_decode waits on pdl_wait() before touching idx, so triggering early lets its CTAs
+    // schedule onto SMs while router_gemv completes and top-8/softmax runs.
+    // Softmax is strictly monotone and top-8 weights are renormalized, so selecting top-8 on raw
+    // logits first cancels the full-256 denominator and cuts 256 expf calls down to 8 in parallel.
+    pdl_trigger();
+    const int t    = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    pdl_wait();
+    if (t >= M) return;
+    const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(t) * ld;
+    int sel_e   = 0;
+    float sel_w = 0.0f;
+    route_token_top8(row, lane, sel_e, sel_w);
+    if (lane < TOPK) {
+        idx[t * TOPK + lane] = sel_e;
+        wts[t * TOPK + lane] = sel_w;
     }
 }
 
@@ -523,6 +537,292 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
     }
 }
 
+// ------------------------------------------------------------------------------ expert-grouped
+// Batched verify steps of 9..64 rows. The decode kernels above run such a step as 8-row chunks,
+// each reading the weights of every expert its rows use, so an expert shared by rows of several
+// chunks is read once per chunk. Here one router CTA turns the T x 8 routing slots into work
+// items of up to 8 slots of one expert (sorted by expert, then slot), and moe_up / moe_down read
+// each used expert's weights once per item. Every slot gets exactly the decode kernels'
+// arithmetic: the same weight tiles, K order and cross-warp sums, with its activation row in one
+// MMA column (columns never mix), so each row's result is bitwise the decode kernels' result.
+
+constexpr int GMAX_T         = kMoeGroupedMaxTokens;  // 64
+constexpr int GMAX_SLOTS     = GMAX_T * TOPK;         // 512
+constexpr int GROUTE_THREADS = GMAX_SLOTS;            // one thread per routing slot
+constexpr int GROUTE_WARPS   = GROUTE_THREADS / 32;
+static_assert(GMAX_SLOTS == 512 && E == 256);
+
+// Work item: expert | first pair << 8 | pair count (1..8) << 20.
+__device__ __forceinline__ int item_expert(int it) { return it & 0xff; }
+__device__ __forceinline__ int item_begin(int it) { return (it >> 8) & 0xfff; }
+__device__ __forceinline__ int item_count(int it) { return it >> 20; }
+
+__global__ __launch_bounds__(GROUTE_THREADS) void moe_route_grouped_kernel(
+    const float* __restrict__ logits, std::int32_t ld, std::int32_t T, std::int32_t* __restrict__ idx,
+    float* __restrict__ wts, std::int32_t* __restrict__ pairs, std::int32_t* __restrict__ items,
+    std::int32_t* __restrict__ n_items) {
+    __shared__ int s_e[GMAX_SLOTS];
+    __shared__ int s_hist[GROUTE_WARPS][E];  // slots of expert e in warp w -> in warps < w
+    __shared__ int s_first[E];               // first pair of expert e
+    __shared__ int s_scan[2][E / 32];
+    pdl_trigger();
+    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    for (int i = tid; i < GROUTE_WARPS * E; i += GROUTE_THREADS) (&s_hist[0][0])[i] = 0;
+    pdl_wait();
+    const float* base = pdl_coherent(logits);
+    for (int t = warp; t < T; t += GROUTE_WARPS) {
+        int sel_e   = 0;
+        float sel_w = 0.0f;
+        route_token_top8(base + static_cast<std::int64_t>(t) * ld, lane, sel_e, sel_w);
+        if (lane < TOPK) {
+            idx[t * TOPK + lane] = sel_e;
+            wts[t * TOPK + lane] = sel_w;
+            s_e[t * TOPK + lane] = sel_e;
+        }
+    }
+    __syncthreads();
+
+    // Rank of each slot among its expert's slots in slot order: within the warp from the match
+    // mask, across warps from the earlier warps' counts.
+    const int nslots    = T * TOPK;
+    const int e         = tid < nslots ? s_e[tid] : -1 - tid;
+    const unsigned same = __match_any_sync(0xffffffffu, e);
+    const int rank_w    = __popc(same & ((1u << lane) - 1u));
+    if (tid < nslots && rank_w == 0) s_hist[warp][e] = __popc(same);
+    __syncthreads();
+
+    int count = 0, n_it = 0;
+    if (tid < E) {
+#pragma unroll
+        for (int w = 0; w < GROUTE_WARPS; ++w) {
+            const int h    = s_hist[w][tid];
+            s_hist[w][tid] = count;
+            count += h;
+        }
+        n_it = (count + 7) >> 3;
+    }
+    int inc_c = count, inc_i = n_it;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int c = __shfl_up_sync(0xffffffffu, inc_c, o);
+        const int i = __shfl_up_sync(0xffffffffu, inc_i, o);
+        if (lane >= o) inc_c += c, inc_i += i;
+    }
+    if (tid < E && lane == 31) s_scan[0][warp] = inc_c, s_scan[1][warp] = inc_i;
+    __syncthreads();
+    if (tid < E) {
+        int first = inc_c - count, it0 = inc_i - n_it;
+        for (int w = 0; w < warp; ++w) first += s_scan[0][w], it0 += s_scan[1][w];
+        s_first[tid] = first;
+        for (int j = 0; j < n_it; ++j)
+            items[it0 + j] = tid | ((first + 8 * j) << 8) | (min(8, count - 8 * j) << 20);
+        if (tid == E - 1) *n_items = it0 + n_it;
+    }
+    __syncthreads();
+    if (tid < nslots) pairs[s_first[e] + s_hist[warp][e] + rank_w] = tid;
+}
+
+// One CTA per (16-row tile of w13, work item): moe_up_decode_kernel's loop and epilogue with the
+// item's slots as MMA columns.
+__global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 8 : (UP_WARPS == 8 ? 4 : 2))
+moe_up_grouped_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ pairs,
+                      const int* __restrict__ items, const int* __restrict__ n_items,
+                      const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
+                      const float* __restrict__ gate_factor, const float* __restrict__ up_factor,
+                      __nv_bfloat16* __restrict__ out) {
+    constexpr int K = H, R = 2 * I;
+    constexpr int CB = K / 2, SB = K / 16;
+    __shared__ float red[UP_WARPS][32][4];
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int tile = blockIdx.x, it = blockIdx.y;
+    pdl_wait();
+    // The down kernel reads the work list before its own pdl_wait(): trigger only after the
+    // router (our predecessor) completed.
+    pdl_trigger();
+    if (it >= ld_dep(n_items)) return;
+    const int item  = ld_dep(items + it);
+    const int e     = item_expert(item);
+    const int count = item_count(item);
+    const int slot  = g < count ? ld_dep(pairs + item_begin(item) + g) : -1;
+
+    const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
+    const __nv_bfloat16* xrow = slot >= 0 ? x + static_cast<std::size_t>(slot >> 3) * K : nullptr;
+    const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
+    const std::uint8_t* wrow = w + row * CB;
+    const std::uint8_t* wsrow = ws + row * SB;
+
+    Frag nxt;
+    load_w<K>(nxt, wrow, wsrow, 4 * warp + t, wpol);
+    load_x(nxt, xrow, 4 * warp + t);
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < UP_ITERS; ++i) {
+        const Frag cur = nxt;
+        if (i + 1 < UP_ITERS) {
+            const int cn = 4 * (warp + (i + 1) * UP_WARPS) + t;
+            load_w<K>(nxt, wrow, wsrow, cn, wpol);
+            load_x(nxt, xrow, cn);
+        }
+        mma_frag(cur, d);
+    }
+
+#pragma unroll
+    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
+    __syncthreads();
+    if (warp == 0) {
+        const float factor = (g & 1) ? up_factor[e] : gate_factor[e];
+        float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ww = 0; ww < UP_WARPS; ++ww)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+#pragma unroll
+        for (int v = 0; v < 4; ++v) s[v] *= factor;
+        const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
+        const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
+        const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
+        const float u3 = __shfl_xor_sync(0xffffffffu, s[3], 4);
+        // Columns 2t and 2t + 1 belong to the slots held by lanes 8t and 8t + 4.
+        const int slot0 = __shfl_sync(0xffffffffu, slot, 8 * t);
+        const int slot1 = __shfl_sync(0xffffffffu, slot, 8 * t + 4);
+        if ((g & 1) == 0) {
+            const int p0 = tile * (TILE / 2) + (g >> 1);
+            const int p1 = p0 + 4;
+            if (slot0 >= 0) {
+                const std::size_t base = static_cast<std::size_t>(slot0) * I;
+                out[base + p0] = __float2bfloat16_rn((s[0] / (1.f + expf(-s[0]))) * u0);
+                out[base + p1] = __float2bfloat16_rn((s[2] / (1.f + expf(-s[2]))) * u2);
+            }
+            if (slot1 >= 0) {
+                const std::size_t base = static_cast<std::size_t>(slot1) * I;
+                out[base + p0] = __float2bfloat16_rn((s[1] / (1.f + expf(-s[1]))) * u1);
+                out[base + p1] = __float2bfloat16_rn((s[3] / (1.f + expf(-s[3]))) * u3);
+            }
+        }
+    }
+}
+
+// One CTA per 16 output channels, DownPar work items in flight (moe_down_combine_decode_kernel's
+// loop), then the same per-row combine over all T rows. ybuf (T x 8 slots x 16 channels) is
+// dynamic shared memory.
+template <int DownPar>
+__global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, 1)
+moe_down_grouped_kernel(const __nv_bfloat16* __restrict__ act, const float* __restrict__ wts,
+                        const int* __restrict__ pairs, const int* __restrict__ items,
+                        const int* __restrict__ n_items_ptr, const std::uint8_t* __restrict__ w,
+                        const std::uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
+                        int T, const float* __restrict__ y_shared, const float* __restrict__ inj,
+                        float* __restrict__ X) {
+    constexpr int K = I, R = H;
+    constexpr int CB = K / 2, SB = K / 16;
+    constexpr int kDownWarps  = DOWN_GROUPS * DownPar;
+    constexpr int kThreads    = kDownWarps * 32;
+    constexpr int kPartStages = 2;
+    constexpr int kYbufStride = TILE + 2;
+    __shared__ float part[kPartStages][kDownWarps][4][32];
+    __shared__ float swts[GMAX_SLOTS];
+    __shared__ int sitems[GMAX_SLOTS];
+    __shared__ int spairs[GMAX_SLOTS];
+    __shared__ int s_nitems;
+    extern __shared__ float ybuf[];  // [T * 8][kYbufStride]
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int tile = blockIdx.x;
+    const int nslots = T * TOPK;
+
+    // The router completed before moe_up triggered: its outputs are settled (see pdl.cuh).
+    if (threadIdx.x == 0) s_nitems = pdl_load_settled(n_items_ptr);
+    for (int i = threadIdx.x; i < nslots; i += kThreads) {
+        swts[i]   = pdl_load_settled_f32(wts + i);
+        spairs[i] = pdl_load_settled(pairs + i);
+    }
+    __syncthreads();
+    const int U = s_nitems;
+    for (int i = threadIdx.x; i < U; i += kThreads) sitems[i] = pdl_load_settled(items + i);
+    __syncthreads();
+
+    const int p = warp / DOWN_GROUPS;
+    const int j_warp = warp & (DOWN_GROUPS - 1);
+    const int c = 4 * j_warp + t;
+    auto xrow = [&](int u) -> const __nv_bfloat16* {
+        const int item = sitems[u];
+        return g < item_count(item)
+                   ? act + static_cast<std::size_t>(spairs[item_begin(item) + g]) * K
+                   : nullptr;
+    };
+    const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
+    auto load = [&](int u, Frag& f) {
+        const int e = item_expert(sitems[u]);
+        const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
+        load_w<K>(f, w + row * CB, ws + row * SB, c, wpol);
+    };
+
+    Frag nxt;
+    if (p < U) load(p, nxt);
+    pdl_wait();
+    pdl_trigger();
+    if (p < U) load_x(nxt, xrow(p), c);
+
+    int stage = 0;
+#pragma unroll 1
+    for (int base = 0; base < U; base += DownPar) {
+        const int st = stage;
+        const Frag cur = nxt;
+        const int u = base + p;
+        if (u + DownPar < U) load(u + DownPar, nxt), load_x(nxt, xrow(u + DownPar), c);
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+        if (u < U) mma_frag(cur, d);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) part[st][warp][v][lane] = d[v];
+        __syncthreads();
+        if (u < U) {
+            float sum = 0.f;
+#pragma unroll
+            for (int grp = 0; grp < DOWN_GROUPS; ++grp) {
+                sum += part[st][p * DOWN_GROUPS + grp][j_warp][lane];
+            }
+            const int item = sitems[u];
+            sum *= wfactor[item_expert(item)];
+            const int n = 2 * t + (j_warp & 1);
+            const int ch = g + ((j_warp >> 1) << 3);
+            if (n < item_count(item)) ybuf[spairs[item_begin(item) + n] * kYbufStride + ch] = sum;
+        }
+        stage ^= 1;
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < TILE * T; i += kThreads) {
+        const int r = i & (TILE - 1);
+        const int n = i / TILE;
+        const int ch = tile * TILE + r;
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            acc = fmaf(swts[n * TOPK + k], ybuf[(n * TOPK + k) * kYbufStride + r], acc);
+        }
+        if (y_shared != nullptr) {
+            acc += ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
+        }
+        const float* injp = inj + static_cast<std::size_t>(n) * 4;
+        const float i0 = ld_dep(injp + 0);
+        const float i1 = ld_dep(injp + 1);
+        const float i2 = ld_dep(injp + 2);
+        const float i3 = ld_dep(injp + 3);
+        float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
+        xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
+        xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
+        xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
+        xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+    }
+}
+
+constexpr std::size_t grouped_ybuf_bytes(int T) {
+    return static_cast<std::size_t>(T) * TOPK * (TILE + 2) * sizeof(float);
+}
+
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("moe: ") + what);
 }
@@ -606,6 +906,89 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
     else if (M <= 6) launch.template operator()<6>();
     else if (M == 7) launch.template operator()<7>();
     else launch.template operator()<MAXM>();
+}
+
+std::size_t moe_grouped_workspace_bytes() {
+    std::size_t off = 0;
+    off = align_up<256>(off + sizeof(std::int32_t) * GMAX_SLOTS);   // idx
+    off = align_up<256>(off + sizeof(float) * GMAX_SLOTS);          // wts
+    off = align_up<256>(off + sizeof(std::int32_t) * GMAX_SLOTS);   // pairs
+    off = align_up<256>(off + sizeof(std::int32_t) * GMAX_SLOTS);   // items
+    off = align_up<256>(off + sizeof(std::int32_t));                // n_items
+    off = align_up<256>(off + sizeof(__nv_bfloat16) * GMAX_SLOTS * I);
+    return off;
+}
+
+MoeGroupedWorkspace make_moe_grouped_workspace(void* base) {
+    auto* p = static_cast<std::uint8_t*>(base);
+    MoeGroupedWorkspace ws{};
+    std::size_t off = 0;
+    ws.idx = reinterpret_cast<std::int32_t*>(p + off);
+    off = align_up<256>(off + sizeof(std::int32_t) * GMAX_SLOTS);
+    ws.wts = reinterpret_cast<float*>(p + off);
+    off = align_up<256>(off + sizeof(float) * GMAX_SLOTS);
+    ws.pairs = reinterpret_cast<std::int32_t*>(p + off);
+    off = align_up<256>(off + sizeof(std::int32_t) * GMAX_SLOTS);
+    ws.items = reinterpret_cast<std::int32_t*>(p + off);
+    off = align_up<256>(off + sizeof(std::int32_t) * GMAX_SLOTS);
+    ws.n_items = reinterpret_cast<std::int32_t*>(p + off);
+    off = align_up<256>(off + sizeof(std::int32_t));
+    ws.act = reinterpret_cast<__nv_bfloat16*>(p + off);
+    return ws;
+}
+
+void moe_route_grouped(const float* router_logits, std::int32_t router_ld, std::int32_t T,
+                       const MoeGroupedWorkspace& ws, cudaStream_t stream) {
+    require(T >= 1 && T <= GMAX_T, "moe_route_grouped: T must be in 1..64");
+    require(router_logits && ws.idx && ws.wts && ws.pairs && ws.items && ws.n_items,
+            "moe_route_grouped: null pointer");
+    require(router_ld >= E, "moe_route_grouped: router_ld < 256");
+    launch_pdl(moe_route_grouped_kernel, dim3(1), GROUTE_THREADS, /*pdl=*/true, stream,
+               router_logits, router_ld, T, ws.idx, ws.wts, ws.pairs, ws.items, ws.n_items);
+}
+
+void moe_up_grouped(const __nv_bfloat16* x, std::int32_t T, const Nvfp4Experts& experts,
+                    const MoeGroupedWorkspace& ws, cudaStream_t stream) {
+    require(T >= 1 && T <= GMAX_T, "moe_up_grouped: T must be in 1..64");
+    require(x && experts.w13 && experts.w13_scale && experts.w13_gate_factor &&
+                experts.w13_up_factor && ws.act,
+            "moe_up_grouped: null pointer");
+    // At most one item per slot, and at most one partial item per used expert beyond T x 8 / 8.
+    const int max_items = std::min(T * TOPK, E + T);
+    const dim3 grid(2 * I / TILE, static_cast<unsigned>(max_items));
+    launch_pdl(moe_up_grouped_kernel, grid, UP_WARPS * 32, /*pdl=*/true, stream, x,
+               static_cast<const int*>(ws.pairs), static_cast<const int*>(ws.items),
+               static_cast<const int*>(ws.n_items), experts.w13, experts.w13_scale,
+               experts.w13_gate_factor, experts.w13_up_factor, ws.act);
+}
+
+void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
+                              const MoeGroupedWorkspace& ws, const float* y_shared,
+                              const float* inj, float* X, bool pdl, cudaStream_t stream) {
+    require(T >= 1 && T <= GMAX_T, "moe_down_combine_grouped: T must be in 1..64");
+    require(ws.act && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
+            "moe_down_combine_grouped: null pointer");
+    constexpr auto kernel = moe_down_grouped_kernel<DOWN_PAR>;
+    const std::size_t smem = grouped_ybuf_bytes(T);
+    static const cudaError_t attr = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T)));
+    CUDA_CHECK(attr);
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(H / TILE);
+    cfg.blockDim = dim3(DOWN_GROUPS * DOWN_PAR * 32);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute a[1];
+    a[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    a[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = a;
+    cfg.numAttrs = (pdl && current_device_supports_pdl()) ? 1 : 0;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<const __nv_bfloat16*>(ws.act),
+                                  static_cast<const float*>(ws.wts),
+                                  static_cast<const int*>(ws.pairs),
+                                  static_cast<const int*>(ws.items),
+                                  static_cast<const int*>(ws.n_items), experts.w2,
+                                  experts.w2_scale, experts.w2_factor, int(T), y_shared, inj, X));
 }
 
 }  // namespace qwengine::kernels

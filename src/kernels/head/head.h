@@ -177,6 +177,48 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         const std::int32_t* in_length = nullptr,
                         std::int32_t* commit_out = nullptr);
 
+// ---------------------------------------------------------------- batched speculative round
+
+// Per-entry device arrays for speculative_accept_batched (entry b = one sequence of the batch).
+// Output pointers address entry 0; entry b's output is at +b*out_stride int32 elements (so the
+// five outputs can live in an array of per-entry structs).
+struct SpecAcceptBatchArgs {
+    const std::int32_t* drafts         = nullptr; // [B][drafts_stride], entry b's drafts first
+    std::int32_t drafts_stride         = 0;       // >= W - 1
+    const std::int32_t* extent         = nullptr; // [B] live drafts P_b (clamped to [0, W-1])
+    const std::int32_t* in_length      = nullptr; // [B] L_b, or null to read *length
+    const SamplingConfig* const* configs = nullptr; // [B] entry b's config
+    const DraftDistribution* const* dists = nullptr; // [B] entry b's draft_dist (entry may be null)
+    const std::int32_t* draft_kind     = nullptr; // [B], or null (one-hot proposals)
+    const std::int32_t* skip           = nullptr; // [B] nonzero: entry untouched, or null
+    // Entries with no live drafts (extent 0) are a 2.1 T = 1 decode step: the token is drawn as
+    // sample() draws it at positions[b * positions_stride] (purpose Decode). Null: bonus draw.
+    const std::int32_t* positions      = nullptr;
+    std::int32_t positions_stride      = 0;
+    std::int32_t* licensed             = nullptr; // [W] per entry
+    std::int32_t* licensed_count       = nullptr;
+    std::int32_t* accepted             = nullptr;
+    std::int32_t* anchor               = nullptr;
+    std::int32_t* length               = nullptr;
+    std::int32_t out_stride            = 0;
+};
+
+[[nodiscard]] std::size_t speculative_accept_batched_workspace_bytes(std::int32_t token_domain,
+                                                                     std::int32_t B,
+                                                                     std::int32_t W);
+
+/**
+ * speculative_accept() for B sequences at once. logits are FP32 [B*W][248320] with entry b's
+ * verification columns at rows b*W .. b*W+W-1. Entry b behaves exactly like
+ * speculative_accept(k = W-1, current_extent = &extent[b], config = configs[b],
+ * draft_dist = dists[b], draft_kind = &draft_kind[b], in_length = &in_length[b]) on those rows,
+ * except that raw-greedy entries (temperature <= 0, no penalties, no relaxation) are never
+ * handled here (they need the argmax path) and must be listed in `skip`.
+ */
+void speculative_accept_batched(const float* logits, std::int32_t B, std::int32_t W,
+                                std::int32_t token_domain, const SpecAcceptBatchArgs& args,
+                                void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
 /**
  * MTP round transition after acceptance (k = verify width - 1, A = clamp(*accepted, 0, k)):
  *   alignment_ids[j] = verify_ids[j+1] for j < A, else *next_anchor   (device I32 [k+1]; the
