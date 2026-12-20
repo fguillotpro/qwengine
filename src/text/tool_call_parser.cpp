@@ -1,6 +1,8 @@
 // Modified for qwengine from cinference:src/models/qwen3_5/frontend/tool_call_parser.cpp @ 383e5db. See NOTICE.
 #include "text/tool_call_parser.h"
 
+#include <cstdlib>
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -592,7 +594,10 @@ std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled) {
     if (!enabled) { return {}; }
     auto contract                    = std::make_shared<ToolCallOutputContract>();
-    contract->enforce_declared_names = true;
+    // QWENGINE_ALLOW_UNDECLARED_TOOLS=1 passes well-formed calls to tools the request did not declare through as
+    // tool calls, so the client can answer "unknown tool" and the agent recovers (instead of the turn ending as text).
+    const char* allow_undeclared     = std::getenv("QWENGINE_ALLOW_UNDECLARED_TOOLS");
+    contract->enforce_declared_names = !(allow_undeclared != nullptr && allow_undeclared[0] == '1');
     contract->tools.reserve(tool_jsons.size());
     for (const std::string& tool_json : tool_jsons) {
         const Json definition = Json::parse(tool_json, nullptr, false);
