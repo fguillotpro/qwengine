@@ -175,11 +175,11 @@ int main() {
             if (entry.path().extension() == ".qwkv" &&
                 entry.path().filename() != "corrupt.qwkv") {
                 std::fstream f(entry.path(), std::ios::binary | std::ios::in | std::ios::out);
-                f.seekp(72);  // flip a token byte right after DiskHeader
+                f.seekp(80);  // flip a token byte right after DiskHeader (80 bytes)
                 char b = 0;
                 f.read(&b, 1);
                 b ^= 0x55;
-                f.seekp(72);
+                f.seekp(80);
                 f.write(&b, 1);
                 break;
             }
@@ -209,8 +209,45 @@ int main() {
         require(lru.find_best_disk(t2).has_value(), "newest entry kept");
     }
 
+    // 6. Multimodal disk KV persistence: image hash isolation + rope_delta restore.
+    const fs::path vis_dir = dir / "vision";
+    fs::create_directories(vis_dir);
+    {
+        std::vector<std::int32_t> toks(400, 777);
+        std::vector<VisionSpan> vis_a{VisionSpan{16, 64, 0x1122334455667788ULL}};
+        std::vector<VisionSpan> vis_b{VisionSpan{16, 64, 0x99AABBCCDDEEFF00ULL}};
+        std::vector<std::uint8_t> pay(1024, 0x7Au);
+        {
+            SessionStore s1(4);
+            s1.enable_disk_cache(make_cfg(vis_dir));
+            require(s1.save_disk_raw(300, io::NgramHistory{11, 22}, toks, pay, -48, vis_a),
+                    "save multimodal disk snapshot");
+            require(s1.has_disk_prefix(toks, 300, vis_a), "has_disk_prefix matches same image");
+            require(!s1.has_disk_prefix(toks, 300, vis_b), "has_disk_prefix rejects different image");
+        }
+        {
+            SessionStore s2(4);
+            s2.enable_disk_cache(make_cfg(vis_dir));
+            require(s2.disk_entry_count() == 1, "reloaded multimodal snapshot");
+            require(!s2.find_best_disk(toks, vis_b).has_value(),
+                    "different image hash does not hit multimodal snapshot");
+            require(!s2.find_best_disk(toks).has_value(),
+                    "text-only prompt does not hit multimodal snapshot");
+            auto m = s2.find_best_disk(toks, vis_a);
+            require(m.has_value() && m->position == 300, "matching image hash hits snapshot");
+            std::int32_t pos = 0, delta = 0;
+            io::NgramHistory hist{};
+            std::vector<std::uint8_t> loaded;
+            std::vector<VisionSpan> loaded_vis;
+            require(s2.load_disk_raw(m->id, pos, hist, loaded, &delta, &loaded_vis),
+                    "load multimodal snapshot");
+            require(pos == 300 && delta == -48 && loaded == pay && loaded_vis == vis_a,
+                    "restored multimodal rope_delta, vision spans, and payload");
+        }
+    }
+
     fs::remove_all(dir, ec);
     std::printf("PASS test_kv_disk_cache (reuse rule, restart, prefix match, fingerprint, CRC, "
-                "LRU eviction)\n");
+                "LRU, vision)\n");
     return 0;
 }

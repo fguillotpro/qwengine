@@ -18,7 +18,7 @@ namespace {
 constexpr std::int32_t kMinBranchPosition = 256;
 constexpr std::size_t kDefaultBranchBudgetBytes = 1536ULL << 20;  // 1.5 GiB pageable host RAM
 constexpr char kDiskMagic[8] = {'Q', 'W', 'K', 'V', 'C', '0', '0', '1'};
-constexpr std::uint32_t kDiskVersion = 1;
+constexpr std::uint32_t kDiskVersion = 2;
 
 struct DiskHeader {
     char magic[8];
@@ -34,9 +34,12 @@ struct DiskHeader {
     std::uint8_t reserved[3];
     std::int32_t hist_prev1;
     std::int32_t hist_prev2;
+    std::int32_t rope_delta;
+    std::uint32_t vision_count;
     std::uint64_t header_crc;
 };
-static_assert(sizeof(DiskHeader) == 72, "DiskHeader must be tightly packed (72 bytes)");
+static_assert(sizeof(DiskHeader) == 80, "DiskHeader must be tightly packed (80 bytes)");
+static_assert(sizeof(VisionSpan) == 16, "VisionSpan must be tightly packed (16 bytes)");
 
 std::uint64_t fnv1a_update(std::uint64_t h, const void* data, std::size_t n) noexcept {
     const auto* p = static_cast<const std::uint8_t*>(data);
@@ -47,15 +50,34 @@ std::uint64_t fnv1a_update(std::uint64_t h, const void* data, std::size_t n) noe
     return h;
 }
 
-std::uint64_t fnv1a_tokens(std::span<const std::int32_t> tokens) noexcept {
-    return fnv1a_update(14695981039346656037ULL, tokens.data(), tokens.size() * sizeof(std::int32_t));
+std::vector<VisionSpan> filter_vision_spans(std::span<const VisionSpan> spans,
+                                            std::int32_t position) {
+    std::vector<VisionSpan> out;
+    for (const VisionSpan& s : spans) {
+        if (s.offset <= position) out.push_back(s);
+    }
+    return out;
 }
 
-std::uint64_t compute_header_crc(const DiskHeader& hdr,
-                                 std::span<const std::int32_t> tokens) noexcept {
+std::uint64_t fnv1a_prefix(std::span<const std::int32_t> tokens,
+                           std::span<const VisionSpan> vision) noexcept {
+    std::uint64_t h =
+        fnv1a_update(14695981039346656037ULL, tokens.data(), tokens.size() * sizeof(std::int32_t));
+    if (!vision.empty()) {
+        h = fnv1a_update(h, vision.data(), vision.size() * sizeof(VisionSpan));
+    }
+    return h;
+}
+
+std::uint64_t compute_header_crc(const DiskHeader& hdr, std::span<const std::int32_t> tokens,
+                                 std::span<const VisionSpan> vision) noexcept {
     std::uint64_t h = fnv1a_update(14695981039346656037ULL, &hdr,
                                    offsetof(DiskHeader, header_crc));
-    return fnv1a_update(h, tokens.data(), tokens.size() * sizeof(std::int32_t));
+    h = fnv1a_update(h, tokens.data(), tokens.size() * sizeof(std::int32_t));
+    if (!vision.empty()) {
+        h = fnv1a_update(h, vision.data(), vision.size() * sizeof(VisionSpan));
+    }
+    return h;
 }
 
 std::uint32_t make_disk_flags(const SessionStore::DiskCacheConfig& cfg) noexcept {
@@ -120,6 +142,32 @@ std::size_t common_prefix(std::span<const std::int32_t> a,
     return i;
 }
 
+std::size_t common_prefix_with_vision(std::span<const std::int32_t> a,
+                                      std::span<const std::int32_t> b,
+                                      std::span<const VisionSpan> a_vision,
+                                      std::span<const VisionSpan> b_vision) noexcept {
+    std::size_t lcp         = common_prefix(a, b);
+    const std::size_t min_i = std::min(a_vision.size(), b_vision.size());
+    for (std::size_t i = 0; i < min_i; ++i) {
+        const VisionSpan& va = a_vision[i];
+        const VisionSpan& vb = b_vision[i];
+        const std::size_t sa = static_cast<std::size_t>(va.offset);
+        const std::size_t sb = static_cast<std::size_t>(vb.offset);
+        if (sa >= lcp && sb >= lcp) break;
+        if (va.offset != vb.offset || va.count != vb.count || va.hash != vb.hash) {
+            lcp = std::min(lcp, std::min(sa, sb));
+            break;
+        }
+    }
+    if (a_vision.size() > min_i) {
+        lcp = std::min(lcp, static_cast<std::size_t>(a_vision[min_i].offset));
+    }
+    if (b_vision.size() > min_i) {
+        lcp = std::min(lcp, static_cast<std::size_t>(b_vision[min_i].offset));
+    }
+    return lcp;
+}
+
 std::size_t reuse_limit(std::size_t lcp, std::size_t prompt_len, bool mtp_layer) noexcept {
     const std::size_t need = mtp_layer ? 1 : 0;
     if (lcp <= need || prompt_len == 0) return 0;
@@ -164,12 +212,14 @@ std::int32_t SessionStore::restore_best(model::ModelRuntime& rt, std::size_t lcp
 }
 
 std::optional<SessionStore::BranchMatch>
-SessionStore::find_best_branch(std::span<const std::int32_t> prompt) const {
+SessionStore::find_best_branch(std::span<const std::int32_t> prompt,
+                               std::span<const VisionSpan> prompt_vision) const {
     if (branches_.empty() || prompt.size() <= 1) return std::nullopt;
     std::optional<BranchMatch> best;
     for (const Branch& b : branches_) {
-        const std::size_t limit =
-            reuse_limit(common_prefix(b.tokens, prompt), prompt.size(), mtp_layer_);
+        const std::size_t lcp =
+            common_prefix_with_vision(b.tokens, prompt, b.vision, prompt_vision);
+        const std::size_t limit = reuse_limit(lcp, prompt.size(), mtp_layer_);
         if (b.position <= 0 || static_cast<std::size_t>(b.position) > limit) continue;
         if (!best || b.position > best->position) {
             best = BranchMatch{b.id, b.position};
@@ -179,19 +229,22 @@ SessionStore::find_best_branch(std::span<const std::int32_t> prompt) const {
 }
 
 bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
-                               std::uint64_t protect_branch_id) {
+                               std::uint64_t protect_branch_id,
+                               std::span<const VisionSpan> seq_vision) {
     sync_async();
     if (slots_ == 0 || branch_budget_bytes_ == 0) return false;
     const std::int32_t pos = rt.position();
     if (pos < kMinBranchPosition || static_cast<std::size_t>(pos) >= seq.size()) return false;
     const std::size_t need = rt.full_snapshot_bytes(pos);
     if (need == 0 || need > branch_budget_bytes_) return false;
+    const std::vector<VisionSpan> prefix_vision = filter_vision_spans(seq_vision, pos);
 
     // Deduplicate: if a parked branch is an exact prefix of `seq` (earlier turn of the same
     // conversation) and is not protected, replace it in place.
     for (auto it = branches_.begin(); it != branches_.end();) {
         if (it->id != protect_branch_id && it->position <= pos &&
-            common_prefix(it->tokens, seq) > static_cast<std::size_t>(it->position)) {
+            common_prefix_with_vision(it->tokens, seq, it->vision, prefix_vision) >
+                static_cast<std::size_t>(it->position)) {
             branch_bytes_ -= it->data.size();
             it = branches_.erase(it);
         } else {
@@ -214,11 +267,13 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
 
     try {
         Branch b;
-        b.id       = next_branch_id_++;
-        b.position = pos;
-        b.history  = rt.ngram_history();
-        b.last_use = ++clock_;
+        b.id         = next_branch_id_++;
+        b.position   = pos;
+        b.rope_delta = rt.rope_delta();
+        b.history    = rt.ngram_history();
+        b.last_use   = ++clock_;
         b.tokens.assign(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(pos) + 1);
+        b.vision     = prefix_vision;
         b.data.resize(need);
         rt.snapshot_full_to(b.data.data(), pos);
         branch_bytes_ += b.data.size();
@@ -232,7 +287,8 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
     }
 }
 
-std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id) {
+std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id,
+                                          std::vector<VisionSpan>* out_vision) {
     sync_async();
     auto it = std::find_if(branches_.begin(), branches_.end(),
                            [branch_id](const Branch& b) { return b.id == branch_id; });
@@ -240,6 +296,8 @@ std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t
     it->last_use = ++clock_;
     const std::int32_t pos = it->position;
     rt.restore_full_from(it->data.data(), pos, it->history);
+    rt.set_rope_delta(it->rope_delta);
+    if (out_vision != nullptr) *out_vision = it->vision;
     clear();
     take(rt);
     return pos;
@@ -465,7 +523,9 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         }
         const std::uint64_t token_bytes =
             static_cast<std::uint64_t>(hdr.token_count) * sizeof(std::int32_t);
-        if (fsize != sizeof(DiskHeader) + token_bytes + hdr.snapshot_bytes) {
+        const std::uint64_t vision_bytes =
+            static_cast<std::uint64_t>(hdr.vision_count) * sizeof(VisionSpan);
+        if (fsize != sizeof(DiskHeader) + token_bytes + vision_bytes + hdr.snapshot_bytes) {
             spdlog::warn("disk KV cache ignoring truncated file {}", fname);
             continue;
         }
@@ -475,8 +535,13 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
                       static_cast<std::streamsize>(token_bytes))) {
             continue;
         }
-        if (fnv1a_tokens(tokens) != hdr.prefix_hash ||
-            compute_header_crc(hdr, tokens) != hdr.header_crc) {
+        std::vector<VisionSpan> vision(hdr.vision_count);
+        if (vision_bytes > 0 && !ifs.read(reinterpret_cast<char*>(vision.data()),
+                                          static_cast<std::streamsize>(vision_bytes))) {
+            continue;
+        }
+        if (fnv1a_prefix(tokens, vision) != hdr.prefix_hash ||
+            compute_header_crc(hdr, tokens, vision) != hdr.header_crc) {
             spdlog::warn("disk KV cache ignoring corrupted header {}", fname);
             continue;
         }
@@ -485,11 +550,13 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         de.id             = next_disk_id_++;
         de.path           = p;
         de.position       = hdr.position;
+        de.rope_delta     = hdr.rope_delta;
         de.history        = io::NgramHistory{hdr.hist_prev1, hdr.hist_prev2};
         de.prefix_hash    = hdr.prefix_hash;
         de.snapshot_bytes = hdr.snapshot_bytes;
         de.file_bytes     = fsize;
         de.tokens         = std::move(tokens);
+        de.vision         = std::move(vision);
         const auto mtime  = dirent.last_write_time(ec);
         loaded.push_back(Loaded{std::move(de), mtime});
     }
@@ -521,12 +588,14 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
 }
 
 std::optional<SessionStore::BranchMatch>
-SessionStore::find_best_disk(std::span<const std::int32_t> prompt) const {
+SessionStore::find_best_disk(std::span<const std::int32_t> prompt,
+                             std::span<const VisionSpan> prompt_vision) const {
     if (!disk_enabled_ || disk_entries_.empty() || prompt.size() <= 1) return std::nullopt;
     std::optional<BranchMatch> best;
     for (const DiskEntry& e : disk_entries_) {
-        const std::size_t limit =
-            reuse_limit(common_prefix(e.tokens, prompt), prompt.size(), mtp_layer_);
+        const std::size_t lcp =
+            common_prefix_with_vision(e.tokens, prompt, e.vision, prompt_vision);
+        const std::size_t limit = reuse_limit(lcp, prompt.size(), mtp_layer_);
         if (e.position <= 0 || static_cast<std::size_t>(e.position) > limit) continue;
         if (!best || e.position > best->position) {
             best = BranchMatch{e.id, e.position};
@@ -535,17 +604,18 @@ SessionStore::find_best_disk(std::span<const std::int32_t> prompt) const {
     return best;
 }
 
-bool SessionStore::has_disk_prefix(std::span<const std::int32_t> tokens,
-                                   std::int32_t position) const {
+bool SessionStore::has_disk_prefix(std::span<const std::int32_t> tokens, std::int32_t position,
+                                   std::span<const VisionSpan> vision) const {
     if (!disk_enabled_ || position <= 0 ||
         static_cast<std::size_t>(position) >= tokens.size()) {
         return false;
     }
-    const auto prefix = tokens.subspan(0, static_cast<std::size_t>(position) + 1);
-    const std::uint64_t ph = fnv1a_tokens(prefix);
+    const auto prefix                           = tokens.subspan(0, static_cast<std::size_t>(position) + 1);
+    const std::vector<VisionSpan> prefix_vision = filter_vision_spans(vision, position);
+    const std::uint64_t ph                      = fnv1a_prefix(prefix, prefix_vision);
     for (const DiskEntry& e : disk_entries_) {
         if (e.position == position && e.prefix_hash == ph &&
-            e.tokens.size() == prefix.size() &&
+            e.tokens.size() == prefix.size() && e.vision == prefix_vision &&
             std::equal(prefix.begin(), prefix.end(), e.tokens.begin())) {
             return true;
         }
@@ -555,18 +625,20 @@ bool SessionStore::has_disk_prefix(std::span<const std::int32_t> tokens,
 
 bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& history,
                                  std::span<const std::int32_t> tokens,
-                                 std::span<const std::uint8_t> payload) {
+                                 std::span<const std::uint8_t> payload, std::int32_t rope_delta,
+                                 std::span<const VisionSpan> vision) {
     if (!disk_enabled_ || position <= 0 || payload.empty() ||
         static_cast<std::size_t>(position) >= tokens.size()) {
         return false;
     }
-    const auto prefix = tokens.subspan(0, static_cast<std::size_t>(position) + 1);
-    const std::uint64_t ph = fnv1a_tokens(prefix);
+    const auto prefix                           = tokens.subspan(0, static_cast<std::size_t>(position) + 1);
+    const std::vector<VisionSpan> prefix_vision = filter_vision_spans(vision, position);
+    const std::uint64_t ph                      = fnv1a_prefix(prefix, prefix_vision);
 
-    // Deduplicate identical (position, prefix): refresh LRU clock and return.
+    // Deduplicate identical (position, prefix, vision): refresh LRU clock and return.
     for (DiskEntry& e : disk_entries_) {
         if (e.position == position && e.prefix_hash == ph &&
-            e.tokens.size() == prefix.size() &&
+            e.tokens.size() == prefix.size() && e.vision == prefix_vision &&
             std::equal(prefix.begin(), prefix.end(), e.tokens.begin())) {
             e.last_use = ++clock_;
             return true;
@@ -575,7 +647,10 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
 
     const std::uint64_t token_bytes =
         static_cast<std::uint64_t>(prefix.size()) * sizeof(std::int32_t);
-    const std::uint64_t total_bytes = sizeof(DiskHeader) + token_bytes + payload.size();
+    const std::uint64_t vision_bytes =
+        static_cast<std::uint64_t>(prefix_vision.size()) * sizeof(VisionSpan);
+    const std::uint64_t total_bytes =
+        sizeof(DiskHeader) + token_bytes + vision_bytes + payload.size();
     if (total_bytes > disk_cfg_.max_bytes) return false;
 
     std::error_code ec;
@@ -603,7 +678,9 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
     hdr.kv_format      = disk_cfg_.kv_format;
     hdr.hist_prev1     = history.prev1;
     hdr.hist_prev2     = history.prev2;
-    hdr.header_crc     = compute_header_crc(hdr, prefix);
+    hdr.rope_delta     = rope_delta;
+    hdr.vision_count   = static_cast<std::uint32_t>(prefix_vision.size());
+    hdr.header_crc     = compute_header_crc(hdr, prefix, prefix_vision);
 
     const std::filesystem::path final_path =
         disk_cfg_.dir / disk_filename(disk_cfg_.fingerprint, ph, position);
@@ -619,6 +696,10 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
         ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         ofs.write(reinterpret_cast<const char*>(prefix.data()),
                   static_cast<std::streamsize>(token_bytes));
+        if (vision_bytes > 0) {
+            ofs.write(reinterpret_cast<const char*>(prefix_vision.data()),
+                      static_cast<std::streamsize>(vision_bytes));
+        }
         ofs.write(reinterpret_cast<const char*>(payload.data()),
                   static_cast<std::streamsize>(payload.size()));
         ofs.flush();
@@ -641,12 +722,14 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
     de.id             = next_disk_id_++;
     de.path           = final_path;
     de.position       = position;
+    de.rope_delta     = rope_delta;
     de.history        = history;
     de.prefix_hash    = ph;
     de.snapshot_bytes = payload.size();
     de.file_bytes     = total_bytes;
     de.last_use       = ++clock_;
     de.tokens.assign(prefix.begin(), prefix.end());
+    de.vision         = prefix_vision;
     disk_bytes_ += de.file_bytes;
     disk_entries_.push_back(std::move(de));
     spdlog::info("saved disk KV snapshot at {} tokens ({:.1f} MiB, {} cached)", position,
@@ -656,7 +739,9 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
 
 bool SessionStore::load_disk_raw(std::uint64_t disk_id, std::int32_t& out_position,
                                  io::NgramHistory& out_history,
-                                 std::vector<std::uint8_t>& out_payload) {
+                                 std::vector<std::uint8_t>& out_payload,
+                                 std::int32_t* out_rope_delta,
+                                 std::vector<VisionSpan>* out_vision) {
     if (!disk_enabled_) return false;
     auto it = std::find_if(disk_entries_.begin(), disk_entries_.end(),
                            [disk_id](const DiskEntry& e) { return e.id == disk_id; });
@@ -679,7 +764,9 @@ bool SessionStore::load_disk_raw(std::uint64_t disk_id, std::int32_t& out_positi
     }
     const std::uint64_t token_bytes =
         static_cast<std::uint64_t>(hdr.token_count) * sizeof(std::int32_t);
-    ifs.seekg(static_cast<std::streamoff>(token_bytes), std::ios::cur);
+    const std::uint64_t vision_bytes =
+        static_cast<std::uint64_t>(hdr.vision_count) * sizeof(VisionSpan);
+    ifs.seekg(static_cast<std::streamoff>(token_bytes + vision_bytes), std::ios::cur);
     out_payload.resize(it->snapshot_bytes);
     if (!ifs.read(reinterpret_cast<char*>(out_payload.data()),
                   static_cast<std::streamsize>(it->snapshot_bytes))) {
@@ -691,40 +778,46 @@ bool SessionStore::load_disk_raw(std::uint64_t disk_id, std::int32_t& out_positi
     it->last_use = ++clock_;
     out_position = it->position;
     out_history  = it->history;
+    if (out_rope_delta != nullptr) *out_rope_delta = it->rope_delta;
+    if (out_vision != nullptr) *out_vision = it->vision;
     return true;
 }
 
 bool SessionStore::save_disk_branch(const model::ModelRuntime& rt,
-                                    std::span<const std::int32_t> seq) {
+                                    std::span<const std::int32_t> seq,
+                                    std::span<const VisionSpan> seq_vision) {
     sync_async();
     if (!disk_enabled_) return false;
     const std::int32_t pos = rt.position();
     if (pos < kMinBranchPosition || static_cast<std::size_t>(pos) >= seq.size()) return false;
-    if (has_disk_prefix(seq, pos)) return true;
+    if (has_disk_prefix(seq, pos, seq_vision)) return true;
     const std::size_t need = rt.full_snapshot_bytes(pos);
     if (need == 0 || need + sizeof(DiskHeader) > disk_cfg_.max_bytes) return false;
     try {
         std::vector<std::uint8_t> payload(need);
         rt.snapshot_full_to(payload.data(), pos);
-        return save_disk_raw(pos, rt.ngram_history(), seq, payload);
+        return save_disk_raw(pos, rt.ngram_history(), seq, payload, rt.rope_delta(), seq_vision);
     } catch (const std::exception& error) {
         spdlog::warn("disk KV cache snapshot failed: {}", error.what());
         return false;
     }
 }
 
-std::int32_t SessionStore::restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id) {
+std::int32_t SessionStore::restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id,
+                                        std::vector<VisionSpan>* out_vision) {
     sync_async();
-    std::int32_t pos = 0;
+    std::int32_t pos        = 0;
+    std::int32_t rope_delta = 0;
     io::NgramHistory hist{};
     std::vector<std::uint8_t> payload;
-    if (!load_disk_raw(disk_id, pos, hist, payload)) return 0;
+    if (!load_disk_raw(disk_id, pos, hist, payload, &rope_delta, out_vision)) return 0;
     if (payload.size() != rt.full_snapshot_bytes(pos)) {
         spdlog::warn("disk KV cache size mismatch at pos {} (got {}, expected {})", pos,
                      payload.size(), rt.full_snapshot_bytes(pos));
         return 0;
     }
     rt.restore_full_from(payload.data(), pos, hist);
+    rt.set_rope_delta(rope_delta);
     clear();
     take(rt);
     spdlog::info("restored disk KV snapshot at {} tokens ({:.1f} MiB)", pos,

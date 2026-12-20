@@ -105,8 +105,39 @@ void parse_messages(const Json& body, GenerationRequest& out) {
                         out.messages.push_back(std::move(tool));
                     } else if (type == "text") {
                         add_text_part(user, str_field(block, "text"));
-                    } else if (type == "image" || type == "document") {
-                        add_text_part(user, "[" + type + " omitted: this server reads text only]");
+                    } else if (type == "image") {
+                        if (block.contains("source") && block.at("source").is_object()) {
+                            const Json& src        = block.at("source");
+                            const std::string kind = str_field(src, "type");
+                            if (kind == "base64") {
+                                const std::string data = str_field(src, "data");
+                                if (data.empty()) {
+                                    bad_request("image source.data must not be empty", "messages");
+                                }
+                                const std::string media = str_field(src, "media_type", "image/png");
+                                ContentPart part;
+                                part.type_raw  = "image_url";
+                                part.is_image  = true;
+                                part.image_url = "data:" + media + ";base64," + data;
+                                user.content.push_back(std::move(part));
+                            } else if (kind == "url") {
+                                const std::string url = str_field(src, "url");
+                                if (url.empty()) {
+                                    bad_request("image source.url must not be empty", "messages");
+                                }
+                                ContentPart part;
+                                part.type_raw  = "image_url";
+                                part.is_image  = true;
+                                part.image_url = url;
+                                user.content.push_back(std::move(part));
+                            } else {
+                                add_text_part(user, "[image omitted: unsupported source type]");
+                            }
+                        } else {
+                            add_text_part(user, "[image omitted: missing source]");
+                        }
+                    } else if (type == "document") {
+                        add_text_part(user, "[document omitted: this server reads text only]");
                     }
                 }
             } else {
