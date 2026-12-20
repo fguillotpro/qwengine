@@ -78,6 +78,7 @@ public:
     // Pre-allocates one pinned snapshot slot at startup so the first request's TTFT does not
     // stall on cudaHostAlloc.
     void preallocate(std::size_t snapshot_bytes);
+    void disable_branch_cache() noexcept { branch_budget_bytes_ = 0; }
 
     struct Entry {
         std::int32_t position   = 0;

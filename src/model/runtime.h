@@ -49,6 +49,7 @@ struct RuntimeOptions {
     bool enable_vision               = true;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
+    int32_t slots                    = 1;  // VRAM-resident sequence slots (1 = default)
 };
 
 struct VisionImageInput {
@@ -146,6 +147,9 @@ public:
 
     // New sequence: zero all state, position 0, n-gram history at sequence start.
     void reset_sequence();
+    [[nodiscard]] int32_t slot_count() const noexcept { return static_cast<int32_t>(slots_.size()); }
+    [[nodiscard]] int32_t active_slot() const noexcept { return active_slot_; }
+    void bind_slot(int32_t slot);
     [[nodiscard]] int32_t position() const noexcept { return position_; }
     [[nodiscard]] int32_t rope_delta() const noexcept { return rope_delta_; }
     void set_rope_delta(int32_t delta) noexcept { rope_delta_ = delta; }
@@ -212,7 +216,19 @@ private:
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;
     kernels::PleDeviceTable ple_device_table_{};
-    std::unique_ptr<ModelState> state_;
+    struct SequenceSlot {
+        std::unique_ptr<ModelState> state;
+        io::NgramHistory history{};
+        int32_t position   = 0;
+        int32_t rope_delta = 0;
+        int32_t last_rows  = 0;
+        std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids{};
+        int32_t dflash_supp_count     = 0;
+        int32_t dflash_supp_write_pos = 0;
+    };
+    std::vector<SequenceSlot> slots_;
+    int32_t active_slot_ = 0;
+    ModelState* state_   = nullptr;  // non-owning pointer to slots_[active_slot_].state
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;
     MappedHostBuffer ple_buf_[2];

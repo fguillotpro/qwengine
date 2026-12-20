@@ -249,7 +249,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.loop_passes     = loop_weights_.num_passes();
         sopt.loop_core_start = loop_weights_.core_start();
         sopt.loop_core_end   = loop_weights_.core_end();
-        state_               = std::make_unique<ModelState>(sopt);
+        const int32_t nslots = std::max<int32_t>(1, options_.slots);
+        slots_.reserve(static_cast<std::size_t>(nslots));
+        for (int32_t i = 0; i < nslots; ++i) {
+            SequenceSlot s;
+            s.state = std::make_unique<ModelState>(sopt);
+            slots_.push_back(std::move(s));
+        }
+        active_slot_ = 0;
+        state_       = slots_[0].state.get();
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
@@ -355,7 +363,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 
     ForwardContext ctx;
     ctx.weights          = &weights_;
-    ctx.state            = state_.get();
+    ctx.state            = state_;
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();
     ctx.ple_weight_scale = ple_store_->weight_scale();
@@ -396,6 +404,48 @@ ModelRuntime::~ModelRuntime() {
             }
         }
         cudaStreamDestroy(stream_);
+    }
+}
+
+void ModelRuntime::bind_slot(int32_t slot) {
+    if (slot < 0 || slot >= slot_count()) {
+        throw std::out_of_range("ModelRuntime::bind_slot: slot out of range");
+    }
+    if (slot == active_slot_) return;
+    // Save active slot scalars and DFlash2 supplement.
+    SequenceSlot& cur         = slots_[static_cast<std::size_t>(active_slot_)];
+    cur.history               = history_;
+    cur.position              = position_;
+    cur.rope_delta            = rope_delta_;
+    cur.last_rows             = last_rows_;
+    cur.dflash_supp_ids       = dflash_supp_ids_;
+    cur.dflash_supp_count     = dflash_supp_count_;
+    cur.dflash_supp_write_pos = dflash_supp_write_pos_;
+
+    // Bind target slot.
+    active_slot_              = slot;
+    SequenceSlot& dst         = slots_[static_cast<std::size_t>(active_slot_)];
+    state_                    = dst.state.get();
+    forward_->set_state(*state_);
+    history_                  = dst.history;
+    position_                 = dst.position;
+    rope_delta_               = dst.rope_delta;
+    last_rows_                = dst.last_rows;
+    dflash_supp_ids_          = dst.dflash_supp_ids;
+    dflash_supp_count_        = dst.dflash_supp_count;
+    dflash_supp_write_pos_    = dst.dflash_supp_write_pos;
+    if (!dflash_supp_stamp_.empty()) {
+        if (++dflash_supp_epoch_ == 0) {
+            std::fill(dflash_supp_stamp_.begin(), dflash_supp_stamp_.end(), 0u);
+            dflash_supp_epoch_ = 1;
+        }
+        for (int32_t i = 0; i < dflash_supp_count_; ++i) {
+            const int32_t tok = dflash_supp_ids_[static_cast<std::size_t>(i)];
+            if (tok >= 0 && static_cast<std::size_t>(tok) < dflash_supp_stamp_.size()) {
+                dflash_supp_stamp_[static_cast<std::size_t>(tok)] = dflash_supp_epoch_;
+            }
+        }
+        dflash_supp_dirty_ = true;
     }
 }
 
