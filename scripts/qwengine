@@ -117,7 +117,7 @@ QWENGINE_CTX="${QWENGINE_CTX:-$profile_ctx}"
 QWENGINE_PREFILL_CHUNK="${QWENGINE_PREFILL_CHUNK:-$profile_prefill_chunk}"
 QWENGINE_MODEL_DIR="$(absolute "${QWENGINE_MODEL_DIR:-models/$profile_directory}")"
 if [[ "${QWENGINE_DFLASH_DIR-}" == none || "${QWENGINE_DFLASH_DIR-}" == off ]]; then
-  QWENGINE_DFLASH_DIR=""
+  QWENGINE_DFLASH_DIR="none"
 else
   QWENGINE_DFLASH_DIR="$(absolute "${QWENGINE_DFLASH_DIR-}")"
   if [[ -z "$QWENGINE_DFLASH_DIR" && -f "$QWENGINE_MODEL_DIR/dflash2/config.json" && -f "$QWENGINE_MODEL_DIR/dflash2/model.safetensors" ]]; then

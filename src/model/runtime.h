@@ -194,6 +194,11 @@ public:
     [[nodiscard]] std::size_t full_snapshot_bytes(int32_t position) const;
     void snapshot_full_to(void* host, int32_t position) const;
     void restore_full_from(const void* host, int32_t position, const io::NgramHistory& history);
+    // Restores an earlier checkpoint `target_position <= full_position` using the position-addressed
+    // KV/indexer prefix stored inside `full_host` together with `fixed_host` (snapshot_bytes at
+    // `target_position`).
+    void restore_full_from_at(const void* full_host, int32_t full_position, const void* fixed_host,
+                              int32_t target_position, const io::NgramHistory& history);
 
     [[nodiscard]] std::string summary() const;
 

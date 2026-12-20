@@ -103,6 +103,8 @@ struct EngineOptions {
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
     std::uint32_t snapshots  = 6;
+    // Max parked RAM branch snapshots (unset = QWENGINE_MAX_BRANCHES env var or default 16; 0 = off).
+    std::optional<std::uint32_t> max_branches;
     // VRAM-resident sequence slots (1 = single-sequence default; >1 = Tier-0 VRAM slot cache).
     std::uint32_t sequence_slots = 1;
     // Max concurrently active interleaved requests (1 = sequential default; >1 = step time-slicing).

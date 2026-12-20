@@ -79,6 +79,8 @@ public:
     // stall on cudaHostAlloc.
     void preallocate(std::size_t snapshot_bytes);
     void disable_branch_cache() noexcept { branch_budget_bytes_ = 0; }
+    void set_max_branches(std::size_t n) noexcept { max_branches_ = n; }
+    [[nodiscard]] std::size_t max_branches() const noexcept { return max_branches_; }
 
     struct Entry {
         std::int32_t position   = 0;
@@ -86,6 +88,17 @@ public:
         io::NgramHistory history{};
         std::uint64_t last_use = 0;
         std::unique_ptr<PinnedHostBuffer> buffer;
+    };
+
+    // Optional earlier non-position checkpoint (e.g. prompt-end) carried alongside a parked
+    // branch's full KV payload so a follow-up turn whose history diverges in the generated tail
+    // (stripped thinking, EOS/template difference, max_tokens cutoff) can still reuse the prompt
+    // prefix without duplicating the QSA KV planes in RAM.
+    struct BranchCheckpoint {
+        std::int32_t position   = 0;
+        std::int32_t rope_delta = 0;
+        io::NgramHistory history{};
+        std::vector<std::uint8_t> fixed_state;
     };
 
     // Full parked branch snapshot (non-position state + active QSA KV & indexer planes) so
@@ -100,6 +113,11 @@ public:
         std::vector<std::int32_t> tokens;
         std::vector<VisionSpan> vision;
         std::vector<std::uint8_t> data;
+        std::optional<BranchCheckpoint> checkpoint;
+
+        [[nodiscard]] std::size_t total_bytes() const noexcept {
+            return data.size() + (checkpoint ? checkpoint->fixed_state.size() : 0);
+        }
     };
 
     struct BranchMatch {
@@ -180,14 +198,26 @@ public:
 
     // Parks the live runtime state + `seq` into the LRU branch cache before a diverging request
     // overwrites GPU KV/GDN state. If `protect_branch_id != 0`, that branch will not be evicted.
+    // Also captures the deepest earlier linear snapshot (typically prompt-end) from `linear_source`
+    // (or `this`) as a lightweight fallback checkpoint inside the same branch.
     bool park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
                      std::uint64_t protect_branch_id = 0,
-                     std::span<const VisionSpan> seq_vision = {});
+                     std::span<const VisionSpan> seq_vision = {},
+                     SessionStore* linear_source = nullptr);
 
-    // Restores full GPU state from the parked branch with `branch_id`, returning its position (or
-    // 0 if not found). Clears stale linear snapshots and records a fresh linear snapshot at that
-    // position.
+    // Host-only branch insertion helper (used by park_branch and unit tests).
+    bool park_branch_raw(std::int32_t position, std::int32_t rope_delta,
+                         const io::NgramHistory& history, std::span<const std::int32_t> seq,
+                         std::span<const std::uint8_t> payload,
+                         std::uint64_t protect_branch_id = 0,
+                         std::span<const VisionSpan> seq_vision = {},
+                         std::optional<BranchCheckpoint> checkpoint = std::nullopt);
+
+    // Restores full GPU state from the parked branch with `branch_id` (at `target_position`, or
+    // the branch's full end position when 0), returning its restored position (or 0 if not found).
+    // Clears stale linear snapshots and records a fresh linear snapshot at that position.
     std::int32_t restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id,
+                                std::int32_t target_position = 0,
                                 std::vector<VisionSpan>* out_vision = nullptr);
 
     // Snapshots the runtime at rt.position() (> 0). Replaces a snapshot at the same position;
@@ -222,7 +252,7 @@ private:
     std::uint64_t clock_          = 0;
     std::uint64_t next_branch_id_ = 1;
     std::size_t branch_budget_bytes_ = 0;
-    std::size_t max_branches_        = 4;
+    std::size_t max_branches_        = 16;
     std::size_t branch_bytes_        = 0;
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<PinnedHostBuffer>> free_;

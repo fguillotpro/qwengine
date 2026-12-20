@@ -397,6 +397,27 @@ kernels::QsaKvFormat to_qsa_kv(KvCacheStorage kv) {
     return kernels::QsaKvFormat::K8V8;
 }
 
+std::filesystem::path resolve_dflash_dir(const EngineOptions& options, bool strict_dflash) {
+    if (!options.dflash_dir.empty()) {
+        const std::string s = options.dflash_dir.string();
+        if (s == "none" || s == "off") return {};
+        return options.dflash_dir;
+    }
+    if (options.speculative.backend == SpeculativeBackend::Auto ||
+        options.speculative.backend == SpeculativeBackend::DFlash) {
+        const auto candidate = options.model_dir / "dflash2";
+        if (std::filesystem::exists(candidate / "config.json") &&
+            std::filesystem::exists(candidate / "model.safetensors")) {
+            return candidate;
+        }
+        if (options.speculative.backend == SpeculativeBackend::DFlash) {
+            if (std::filesystem::exists(candidate / "config.json")) return candidate;
+            if (strict_dflash) throw StartupError("--spec dflash requires --dflash-dir PATH");
+        }
+    }
+    return {};
+}
+
 EngineOptions resolve_initial_options(EngineOptions options) {
     if (options.model_dir.empty()) {
         throw std::invalid_argument("EngineOptions.model_dir is empty");
@@ -406,11 +427,7 @@ EngineOptions resolve_initial_options(EngineOptions options) {
             throw StartupError("cannot select CUDA device " + std::to_string(options.device));
         }
         const model::ModelConfig cfg = model::ModelConfig::from_model_dir(options.model_dir);
-        std::filesystem::path dflash_dir = options.dflash_dir;
-        if (dflash_dir.empty() && options.speculative.backend == SpeculativeBackend::DFlash &&
-            std::filesystem::exists(options.model_dir / "dflash2" / "config.json")) {
-            dflash_dir = options.model_dir / "dflash2";
-        }
+        const std::filesystem::path dflash_dir = resolve_dflash_dir(options, /*strict_dflash=*/false);
         const bool dflash = !dflash_dir.empty() &&
                             (options.speculative.backend == SpeculativeBackend::Auto ||
                              options.speculative.backend == SpeculativeBackend::DFlash);
@@ -495,13 +512,9 @@ void Engine::Impl::start_runtime() {
     std::size_t free_before = 0, total = 0;
     cudaMemGetInfo(&free_before, &total);
 
-    std::filesystem::path dflash_dir = options.dflash_dir;
-    if (dflash_dir.empty() && options.speculative.backend == SpeculativeBackend::DFlash) {
-        if (std::filesystem::exists(options.model_dir / "dflash2" / "config.json")) {
-            dflash_dir = options.model_dir / "dflash2";
-        } else {
-            throw StartupError("--spec dflash requires --dflash-dir PATH");
-        }
+    const std::filesystem::path dflash_dir = resolve_dflash_dir(options, /*strict_dflash=*/true);
+    if (options.dflash_dir.empty() && !dflash_dir.empty()) {
+        spdlog::info("auto-detected DFlash2 draft checkpoint at {}", dflash_dir.string());
     }
     const bool dflash = !dflash_dir.empty() &&
                         (options.speculative.backend == SpeculativeBackend::Auto ||
@@ -553,6 +566,9 @@ void Engine::Impl::start_runtime() {
         snapshot_slots = 32;
     }
     sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
+    if (options.max_branches.has_value()) {
+        sessions_->set_max_branches(*options.max_branches);
+    }
     if (integrated == 0 && rt_->slot_count() == 1) {
         sessions_->preallocate(rt_->snapshot_bytes());
     }
@@ -839,7 +855,7 @@ void Engine::Impl::process(RequestState& rq) {
                                          ? (use_disk || use_branch || live_pos == 0)
                                          : (use_disk || use_branch || live_pos < rt_->position());
             if (!seq_.empty() && rt_->position() > 0 && should_park) {
-                sessions_->park_branch(*rt_, seq_, keep_id, seq_vision_);
+                sessions_->park_branch(*rt_, seq_, keep_id, seq_vision_, active_linear_);
             }
             if (use_disk) {
                 reused = sessions_->restore_disk(*rt_, disk_match->id);
@@ -849,7 +865,7 @@ void Engine::Impl::process(RequestState& rq) {
                 }
             }
             if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-                reused = sessions_->restore_branch(*rt_, branch_match->id);
+                reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position);
                 if (reused > 0 && active_linear_ != sessions_.get()) {
                     active_linear_->clear();
                     active_linear_->take(*rt_);
@@ -1445,7 +1461,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
             const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
             const bool should_park      = (use_disk || use_branch || live_pos == 0);
             if (!sc.seq.empty() && rt_->position() > 0 && should_park) {
-                sessions_->park_branch(*rt_, sc.seq, keep_id, sc.seq_vision);
+                sessions_->park_branch(*rt_, sc.seq, keep_id, sc.seq_vision, sc.linear.get());
             }
             if (use_disk) {
                 reused = sessions_->restore_disk(*rt_, disk_match->id);
@@ -1455,7 +1471,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
                 }
             }
             if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-                reused = sessions_->restore_branch(*rt_, branch_match->id);
+                reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position);
                 if (reused > 0) {
                     sc.linear->clear();
                     sc.linear->take(*rt_);

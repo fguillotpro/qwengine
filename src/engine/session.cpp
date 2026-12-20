@@ -101,6 +101,10 @@ SessionStore::SessionStore(std::uint32_t slots, bool mtp_layer)
         const long mb        = std::atol(env);
         branch_budget_bytes_ = mb > 0 ? (static_cast<std::size_t>(mb) << 20) : 0;
     }
+    if (const char* env = std::getenv("QWENGINE_MAX_BRANCHES")) {
+        const long n  = std::atol(env);
+        max_branches_ = n > 0 ? static_cast<std::size_t>(std::min<long>(n, 256)) : 0;
+    }
 }
 
 SessionStore::~SessionStore() {
@@ -220,32 +224,54 @@ SessionStore::find_best_branch(std::span<const std::int32_t> prompt,
         const std::size_t lcp =
             common_prefix_with_vision(b.tokens, prompt, b.vision, prompt_vision);
         const std::size_t limit = reuse_limit(lcp, prompt.size(), mtp_layer_);
-        if (b.position <= 0 || static_cast<std::size_t>(b.position) > limit) continue;
-        if (!best || b.position > best->position) {
-            best = BranchMatch{b.id, b.position};
+        std::int32_t match_pos  = 0;
+        if (b.position > 0 && static_cast<std::size_t>(b.position) <= limit) {
+            match_pos = b.position;
+        } else if (b.checkpoint.has_value() && b.checkpoint->position > 0 &&
+                   static_cast<std::size_t>(b.checkpoint->position) <= limit) {
+            match_pos = b.checkpoint->position;
+        }
+        if (match_pos <= 0) continue;
+        if (!best || match_pos > best->position) {
+            best = BranchMatch{b.id, match_pos};
         }
     }
     return best;
 }
 
-bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
-                               std::uint64_t protect_branch_id,
-                               std::span<const VisionSpan> seq_vision) {
-    sync_async();
-    if (slots_ == 0 || branch_budget_bytes_ == 0) return false;
-    const std::int32_t pos = rt.position();
-    if (pos < kMinBranchPosition || static_cast<std::size_t>(pos) >= seq.size()) return false;
-    const std::size_t need = rt.full_snapshot_bytes(pos);
+bool SessionStore::park_branch_raw(std::int32_t position, std::int32_t rope_delta,
+                                   const io::NgramHistory& history,
+                                   std::span<const std::int32_t> seq,
+                                   std::span<const std::uint8_t> payload,
+                                   std::uint64_t protect_branch_id,
+                                   std::span<const VisionSpan> seq_vision,
+                                   std::optional<BranchCheckpoint> checkpoint) {
+    if (slots_ == 0 || branch_budget_bytes_ == 0 || max_branches_ == 0) return false;
+    if (position < kMinBranchPosition || static_cast<std::size_t>(position) >= seq.size()) {
+        return false;
+    }
+    const std::size_t need = payload.size();
     if (need == 0 || need > branch_budget_bytes_) return false;
-    const std::vector<VisionSpan> prefix_vision = filter_vision_spans(seq_vision, pos);
+    if (checkpoint.has_value()) {
+        if (checkpoint->position < kMinBranchPosition || checkpoint->position >= position ||
+            checkpoint->fixed_state.empty() ||
+            need + checkpoint->fixed_state.size() > branch_budget_bytes_) {
+            checkpoint.reset();
+        }
+    }
+    const std::size_t total_need = need + (checkpoint ? checkpoint->fixed_state.size() : 0);
+    const std::vector<VisionSpan> prefix_vision = filter_vision_spans(seq_vision, position);
 
-    // Deduplicate: if a parked branch is an exact prefix of `seq` (earlier turn of the same
-    // conversation) and is not protected, replace it in place.
+    // Deduplicate: if a parked branch is an earlier turn of the same conversation (its end or
+    // prompt-end checkpoint is a reusable prefix of `seq`) and is not protected, replace in place.
     for (auto it = branches_.begin(); it != branches_.end();) {
-        if (it->id != protect_branch_id && it->position <= pos &&
-            common_prefix_with_vision(it->tokens, seq, it->vision, prefix_vision) >
-                static_cast<std::size_t>(it->position)) {
-            branch_bytes_ -= it->data.size();
+        const std::int32_t dedup_pos =
+            it->checkpoint.has_value() ? it->checkpoint->position : it->position;
+        const std::size_t lcp =
+            common_prefix_with_vision(it->tokens, seq, it->vision, prefix_vision);
+        if (it->id != protect_branch_id && it->position <= position &&
+            reuse_limit(lcp, seq.size(), mtp_layer_) >= static_cast<std::size_t>(dedup_pos)) {
+            branch_bytes_ -= it->total_bytes();
             it = branches_.erase(it);
         } else {
             ++it;
@@ -253,33 +279,36 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
     }
 
     // Evict LRU non-protected branches until within both slot and byte budgets.
-    while (!branches_.empty() &&
-           (branches_.size() >= max_branches_ || branch_bytes_ + need > branch_budget_bytes_)) {
+    while (!branches_.empty() && (branches_.size() >= max_branches_ ||
+                                  branch_bytes_ + total_need > branch_budget_bytes_)) {
         auto victim = branches_.end();
         for (auto it = branches_.begin(); it != branches_.end(); ++it) {
             if (it->id == protect_branch_id) continue;
             if (victim == branches_.end() || it->last_use < victim->last_use) victim = it;
         }
         if (victim == branches_.end()) return false;
-        branch_bytes_ -= victim->data.size();
+        branch_bytes_ -= victim->total_bytes();
         branches_.erase(victim);
     }
 
     try {
         Branch b;
         b.id         = next_branch_id_++;
-        b.position   = pos;
-        b.rope_delta = rt.rope_delta();
-        b.history    = rt.ngram_history();
+        b.position   = position;
+        b.rope_delta = rope_delta;
+        b.history    = history;
         b.last_use   = ++clock_;
-        b.tokens.assign(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(pos) + 1);
+        b.tokens.assign(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(position) + 1);
         b.vision     = prefix_vision;
-        b.data.resize(need);
-        rt.snapshot_full_to(b.data.data(), pos);
-        branch_bytes_ += b.data.size();
+        b.data.assign(payload.begin(), payload.end());
+        b.checkpoint = std::move(checkpoint);
+        branch_bytes_ += b.total_bytes();
         branches_.push_back(std::move(b));
-        spdlog::debug("parked branch {} at {} tokens ({:.1f} MiB, {} cached)",
-                      branches_.back().id, pos, double(need) / double(1 << 20), branches_.size());
+        spdlog::debug("parked branch {} at {} tokens (ckpt={}, {:.1f} MiB, {}/{} cached)",
+                      branches_.back().id, position,
+                      branches_.back().checkpoint ? branches_.back().checkpoint->position : 0,
+                      double(branches_.back().total_bytes()) / double(1 << 20), branches_.size(),
+                      max_branches_);
         return true;
     } catch (const std::exception& error) {
         spdlog::warn("branch cache park failed: {}", error.what());
@@ -287,17 +316,71 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
     }
 }
 
+bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
+                               std::uint64_t protect_branch_id,
+                               std::span<const VisionSpan> seq_vision,
+                               SessionStore* linear_source) {
+    sync_async();
+    SessionStore* src = linear_source != nullptr ? linear_source : this;
+    if (src != this) src->sync_async();
+    if (slots_ == 0 || branch_budget_bytes_ == 0 || max_branches_ == 0) return false;
+    const std::int32_t pos = rt.position();
+    if (pos < kMinBranchPosition || static_cast<std::size_t>(pos) >= seq.size()) return false;
+    const std::size_t need = rt.full_snapshot_bytes(pos);
+    if (need == 0 || need > branch_budget_bytes_) return false;
+
+    // Pick the deepest linear snapshot before `pos` (typically the prompt-end snapshot) so the
+    // parked branch remains reusable even if the next turn diverges in the generated tail.
+    std::optional<BranchCheckpoint> checkpoint;
+    const Entry* best_ckpt = nullptr;
+    for (const Entry& e : src->entries_) {
+        if (e.position >= kMinBranchPosition && e.position < pos && e.buffer != nullptr &&
+            e.buffer->data() != nullptr && e.buffer->size() > 0) {
+            if (best_ckpt == nullptr || e.position > best_ckpt->position) best_ckpt = &e;
+        }
+    }
+    try {
+        if (best_ckpt != nullptr && need + best_ckpt->buffer->size() <= branch_budget_bytes_) {
+            BranchCheckpoint ck;
+            ck.position   = best_ckpt->position;
+            ck.rope_delta = best_ckpt->rope_delta;
+            ck.history    = best_ckpt->history;
+            const auto* p = static_cast<const std::uint8_t*>(best_ckpt->buffer->data());
+            ck.fixed_state.assign(p, p + best_ckpt->buffer->size());
+            checkpoint = std::move(ck);
+        }
+        std::vector<std::uint8_t> payload(need);
+        rt.snapshot_full_to(payload.data(), pos);
+        return park_branch_raw(pos, rt.rope_delta(), rt.ngram_history(), seq, payload,
+                               protect_branch_id, seq_vision, std::move(checkpoint));
+    } catch (const std::exception& error) {
+        spdlog::warn("branch cache park failed: {}", error.what());
+        return false;
+    }
+}
+
 std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id,
+                                          std::int32_t target_position,
                                           std::vector<VisionSpan>* out_vision) {
     sync_async();
     auto it = std::find_if(branches_.begin(), branches_.end(),
                            [branch_id](const Branch& b) { return b.id == branch_id; });
     if (it == branches_.end()) return 0;
     it->last_use = ++clock_;
-    const std::int32_t pos = it->position;
-    rt.restore_full_from(it->data.data(), pos, it->history);
-    rt.set_rope_delta(it->rope_delta);
-    if (out_vision != nullptr) *out_vision = it->vision;
+    std::int32_t pos = 0;
+    if (target_position <= 0 || target_position == it->position) {
+        pos = it->position;
+        rt.restore_full_from(it->data.data(), pos, it->history);
+        rt.set_rope_delta(it->rope_delta);
+    } else if (it->checkpoint.has_value() && target_position == it->checkpoint->position) {
+        pos = it->checkpoint->position;
+        rt.restore_full_from_at(it->data.data(), it->position, it->checkpoint->fixed_state.data(),
+                                pos, it->checkpoint->history);
+        rt.set_rope_delta(it->checkpoint->rope_delta);
+    } else {
+        return 0;
+    }
+    if (out_vision != nullptr) *out_vision = filter_vision_spans(it->vision, pos);
     clear();
     take(rt);
     return pos;

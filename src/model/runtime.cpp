@@ -972,6 +972,54 @@ void ModelRuntime::restore_full_from(const void* host, int32_t position,
     last_rows_ = 0;
 }
 
+void ModelRuntime::restore_full_from_at(const void* full_host, int32_t full_position,
+                                        const void* fixed_host, int32_t target_position,
+                                        const io::NgramHistory& history) {
+    if (target_position < 0 || target_position > full_position ||
+        full_position > options_.max_context) {
+        throw std::out_of_range("restore_full_from_at: position out of range");
+    }
+    state_->ensure_capacity(target_position);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const auto* fixed_src = static_cast<const unsigned char*>(fixed_host);
+    for (const auto& r : state_->snapshot_regions()) {
+        CUDA_CHECK(cudaMemcpyAsync(r.data, fixed_src, r.bytes, cudaMemcpyHostToDevice, stream_));
+        fixed_src += (r.bytes + 255) / 256 * 256;
+    }
+    const std::size_t full_page_tokens =
+        ((std::size_t(full_position) + std::size_t(kernels::kQsaKvPageTokens) - 1) /
+         std::size_t(kernels::kQsaKvPageTokens)) *
+        std::size_t(kernels::kQsaKvPageTokens);
+    const std::size_t target_page_tokens =
+        ((std::size_t(target_position) + std::size_t(kernels::kQsaKvPageTokens) - 1) /
+         std::size_t(kernels::kQsaKvPageTokens)) *
+        std::size_t(kernels::kQsaKvPageTokens);
+    const auto* src     = static_cast<const unsigned char*>(full_host) + snapshot_bytes();
+    unsigned char* base = state_->base();
+    for (const auto& r : ModelState::position_regions(state_->options())) {
+        const std::size_t full_nb = std::min(r.bytes, full_page_tokens * r.bytes_per_token);
+        const std::size_t copy_nb = std::min(r.bytes, target_page_tokens * r.bytes_per_token);
+        if (copy_nb > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(base + r.offset, src, copy_nb, cudaMemcpyHostToDevice,
+                                       stream_));
+        }
+        src += (full_nb + 255) / 256 * 256;
+    }
+    const kernels::GdnStepControl control{0, 0, 0, 0};
+    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
+                               cudaMemcpyHostToDevice, stream_));
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        if (state_->gdn_records(p).pending != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(state_->gdn_records(p).pending, 0,
+                                       sizeof(kernels::GdnPendingFold), stream_));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    position_  = target_position;
+    history_   = history;
+    last_rows_ = 0;
+}
+
 std::string ModelRuntime::summary() const {
     constexpr double kGiB = double(1ull << 30);
     std::ostringstream o;

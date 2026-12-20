@@ -133,6 +133,8 @@ private:
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
+    [[nodiscard]] bool all_mappings_resident() const noexcept;
+    void refresh_residency() noexcept;
     // Address of n-gram row `row` (mapped file or resident INT4 table).
     const std::uint8_t* row_address(std::uint64_t row) const noexcept;
     void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
@@ -170,6 +172,8 @@ private:
     bool async_active_                    = false;
 
     // Non-blocking idle-only page-cache pre-warmer for host-RAM mode.
+    std::atomic<bool> mappings_resident_{false};
+    std::uint64_t next_residency_check_ = 0;
     std::atomic<bool> prewarm_stop_{false};
     std::atomic<int> prewarm_pause_{0};
     std::thread prewarm_thread_;

@@ -119,6 +119,31 @@ void test_reasoning_effort_and_cli() {
         }
         require(threw_gt, "--max-active > --slots rejected");
     }
+
+    // --branches N accepts [0,256] and rejects 257.
+    {
+        EngineOptions b_opts;
+        require(!b_opts.max_branches.has_value(), "--branches unset by default");
+        const char* eight = "8";
+        require(serve::parse_engine_flag("--branches", [&](const char*) { return eight; }, b_opts),
+                "parse --branches 8");
+        require(b_opts.max_branches.has_value() && *b_opts.max_branches == 8,
+                "--branches sets max_branches = 8");
+        const char* zero = "0";
+        require(serve::parse_engine_flag("--branches", [&](const char*) { return zero; }, b_opts),
+                "parse --branches 0");
+        require(b_opts.max_branches.has_value() && *b_opts.max_branches == 0,
+                "--branches 0 disables branch parking");
+        bool threw_hi = false;
+        try {
+            EngineOptions bad_b;
+            const char* hi = "257";
+            serve::parse_engine_flag("--branches", [&](const char*) { return hi; }, bad_b);
+        } catch (const std::invalid_argument&) {
+            threw_hi = true;
+        }
+        require(threw_hi, "--branches 257 rejected");
+    }
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 

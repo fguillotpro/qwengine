@@ -217,6 +217,10 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
         }
 #endif
         if (int4_) load_resident_int4();
+        else {
+            mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
+            next_residency_check_ = 262144;
+        }
     } catch (...) {
         release_host_mappings();
         throw;
@@ -410,12 +414,29 @@ void PleStore::start_background_prewarm() {
             }
             sys::close_fd(fd);
         }
+        if (!prewarm_stop_.load(std::memory_order_relaxed)) {
+            mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
+        }
     });
 }
 
 void PleStore::stop_prewarm() {
     prewarm_stop_.store(true, std::memory_order_relaxed);
     if (prewarm_thread_.joinable()) prewarm_thread_.join();
+}
+
+bool PleStore::all_mappings_resident() const noexcept {
+    if (mappings_.empty()) return true;
+    for (const auto& m : mappings_) {
+        if (!sys::mapping_mostly_resident(m.addr, m.length)) return false;
+    }
+    return true;
+}
+
+void PleStore::refresh_residency() noexcept {
+    if (mappings_.empty() || lookups_ < next_residency_check_) return;
+    mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
+    next_residency_check_ = lookups_ + 262144;
 }
 
 void PleStore::ensure_gather_pool() {
@@ -508,9 +529,10 @@ void PleStore::run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, s
                               std::size_t chunk) noexcept {
     // A row of the mapped file outside the page cache faults in the copy below and waits for its
     // own disk read, one at a time per thread. Start the reads of every row first (4-row slices
-    // shared by all threads) so the copies wait on reads already in flight together. The resident
-    // INT4 table (no file mappings) is in RAM already.
-    if (!mappings_.empty()) {
+    // shared by all threads) so the copies wait on reads already in flight together. Skip when
+    // the resident INT4 table is used or when the mapped shards are already resident in OS page
+    // cache (avoids thousands of no-op madvise syscalls on warm prefill).
+    if (!mappings_.empty() && !mappings_resident_.load(std::memory_order_relaxed)) {
         constexpr std::size_t kAdviseChunk = 4;
         for (;;) {
             const std::size_t begin =
@@ -540,6 +562,7 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
         return;
     }
     const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    refresh_residency();
     ensure_gather_pool();
     // Ensure any straggler worker from the prior step has exited run_work_steal before reusing state.
     while (workers_left_.load(std::memory_order_acquire) > 0) {
@@ -595,6 +618,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
         ids = heap_ids.data();
     }
     ngram_row_ids(params_, tokens, T, history, ids);
+    refresh_residency();
     if (T >= kParallelMinT) {
         ensure_gather_pool();
         while (workers_left_.load(std::memory_order_acquire) > 0) {
@@ -628,9 +652,9 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
 #endif
         }
     } else {
-        // Start every row's page-cache read before the first copy blocks on one (rows of the
-        // mapped file; the resident INT4 table needs none).
-        if (!mappings_.empty()) {
+        // Start every row's page-cache read before the first copy blocks on one (skip when the
+        // resident INT4 table is used or when the mapped shards are already warm in page cache).
+        if (!mappings_.empty() && !mappings_resident_.load(std::memory_order_relaxed)) {
             for (std::size_t i = 0; i < n; ++i) {
                 sys::advise_willneed_mapped(row_address(ids[i]), row_bytes_);
             }
