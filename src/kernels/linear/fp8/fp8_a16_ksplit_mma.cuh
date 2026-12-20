@@ -18,6 +18,7 @@
 #include "kernels/linear/fp8/fp8_config.h"
 #include "kernels/linear/linear_output.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 
 #include <cstdint>
@@ -35,7 +36,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
     constexpr int kWarps      = Schedule::kKWarps;
     constexpr int kRowsPerCta = Schedule::kRowsPerCta;
     constexpr int kGroupK     = Schedule::kGroupK;
-    constexpr int kGroups     = kHidden / kGroupK;
+    // ClusterK > 1: the CTAs of a cluster split K into ClusterK contiguous slices of the same
+    // sixteen rows; rank 0 adds the other ranks' sums (in rank order, over DSMEM) and stores.
+    constexpr int kClusterK   = Schedule::kClusterK;
+    constexpr int kSliceK     = kHidden / kClusterK;
+    constexpr int kGroups     = kSliceK / kGroupK;
+    static_assert((kSliceK % kGroupK) == 0);
     constexpr int kTileTokens = Schedule::kTileTokens;
     constexpr int kTokenMmas  = kTileTokens / 8;
     static_assert((kHidden % kGroupK) == 0);
@@ -62,8 +68,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
     const int lane         = tid & 31;
     const int gid          = lane >> 2;
     const int lid          = lane & 3;
-    const int row0         = static_cast<int>(blockIdx.x) * kRowsPerCta;
-    const int srow0        = static_cast<int>(blockIdx.x) * (kRowsPerCta / 2);
+    const int row_tile     = static_cast<int>(blockIdx.x) / kClusterK;
+    const int k_rank       = static_cast<int>(blockIdx.x) % kClusterK;  // cluster rank (x-major)
+    const int k_begin      = k_rank * kSliceK;
+    const int row0         = row_tile * kRowsPerCta;
+    const int srow0        = row_tile * (kRowsPerCta / 2);
     constexpr int kHalfRows = Geometry::kOutputRows / 2;
     const auto weight_row_of = [&](int r) {
         if constexpr (PairRows) {
@@ -171,9 +180,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
     // after it; every copy of a stage still lands in that stage's cp.async group.
     pdl_trigger();
     if constexpr (kStages == 1) {
-        stage_codes(0, 0);
+        stage_codes(0, k_begin);
         pdl_wait();
-        stage_activation(0, 0);
+        stage_activation(0, k_begin);
         cp_commit();
         cp_wait<0>();
         __syncthreads();
@@ -183,7 +192,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
             multiply_group(0);
             if (group_index + 1 < kGroups) {
                 __syncthreads();
-                const int next_k0 = (group_index + 1) * kGroupK;
+                const int next_k0 = k_begin + (group_index + 1) * kGroupK;
                 stage_codes(0, next_k0);
                 stage_activation(0, next_k0);
                 cp_commit();
@@ -197,12 +206,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
         // longer read) with group g + kStages - 1 before multiplying group g.
 #pragma unroll
         for (int stage = 0; stage + 1 < kStages; ++stage) {
-            if (stage < kGroups) stage_codes(stage, stage * kGroupK);
+            if (stage < kGroups) stage_codes(stage, k_begin + stage * kGroupK);
         }
         pdl_wait();
 #pragma unroll
         for (int stage = 0; stage + 1 < kStages; ++stage) {
-            if (stage < kGroups) stage_activation(stage, stage * kGroupK);
+            if (stage < kGroups) stage_activation(stage, k_begin + stage * kGroupK);
             cp_commit();
         }
 #pragma unroll
@@ -211,8 +220,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
             __syncthreads();
             const int refill = group_index + kStages - 1;
             if (refill < kGroups) {
-                stage_codes(refill % kStages, refill * kGroupK);
-                stage_activation(refill % kStages, refill * kGroupK);
+                stage_codes(refill % kStages, k_begin + refill * kGroupK);
+                stage_activation(refill % kStages, k_begin + refill * kGroupK);
             }
             cp_commit();
             multiply_group(group_index % kStages);
@@ -249,6 +258,61 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
     }
     __syncthreads();
 
+    float4 sums[kTokenMmas];
+    if (warp == 0) {
+#pragma unroll
+        for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+            float4 sum = make_float4(accumulators[token_mma][0], accumulators[token_mma][1],
+                                     accumulators[token_mma][2], accumulators[token_mma][3]);
+#pragma unroll
+            for (int split = 2; split < kWarps; split += 2) {
+                const float4 value =
+                    load_vec<float4>(partial + ((split * kTokenMmas + token_mma) * 32 + lane) * 4);
+                sum.x += value.x;
+                sum.y += value.y;
+                sum.z += value.z;
+                sum.w += value.w;
+            }
+            sums[token_mma] = sum;
+            // Warp 0's slot of partial is otherwise unused: the CTA sum for cluster rank 0.
+            if constexpr (kClusterK > 1) {
+                store_vec(partial + (token_mma * 32 + lane) * 4, sum);
+            }
+        }
+    }
+    if constexpr (kClusterK > 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        namespace cg = cooperative_groups;
+        const cg::cluster_group cluster = cg::this_cluster();
+        cluster.sync();
+        if (k_rank == 0 && warp == 0) {
+#pragma unroll
+            for (int rank = 1; rank < kClusterK; ++rank) {
+                const float* remote = cluster.map_shared_rank(partial, rank);
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    const float4 value = *reinterpret_cast<const float4*>(
+                        remote + (token_mma * 32 + lane) * 4);
+                    sums[token_mma].x += value.x;
+                    sums[token_mma].y += value.y;
+                    sums[token_mma].z += value.z;
+                    sums[token_mma].w += value.w;
+                }
+            }
+        }
+        // Ranks > 0 keep their shared memory alive until rank 0 has read it.
+        cluster.sync();
+#endif
+        if (k_rank != 0) return;
+    }
+
+    // Read-modify-write outputs (GrWrite: preload() fetches X / inj) go through shared memory so
+    // every thread stores a share of the tile, all of its loads issued before its stores. Warp 0
+    // storing element by element serializes an L2 round trip per element (the policy's loads may
+    // alias its earlier stores), which dominated the 16..32-row tiles. Same values, same fmaf.
+    // Batched-step schedules only: single-request and prefill tiles compile to the warp-0 stores.
+    constexpr bool kSpreadStores = Schedule::kBatchedEpilogue && !PairRows &&
+                                   requires(const Output& o) { o.preload(0, 0); };
     if (warp == 0) {
         unsigned lane_scale = 0;
         if (lid < 2) {
@@ -264,19 +328,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
 
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-            float4 sum = make_float4(accumulators[token_mma][0], accumulators[token_mma][1],
-                                     accumulators[token_mma][2], accumulators[token_mma][3]);
-#pragma unroll
-            for (int split = 2; split < kWarps; split += 2) {
-                const float4 value =
-                    load_vec<float4>(partial + ((split * kTokenMmas + token_mma) * 32 + lane) * 4);
-                sum.x += value.x;
-                sum.y += value.y;
-                sum.z += value.z;
-                sum.w += value.w;
-            }
+            const float4 sum = sums[token_mma];
             const int token0 = token_mma * 8 + 2 * lid;
-            if constexpr (PairRows) {
+            if constexpr (kSpreadStores) {
+                // Warp 0's partial slot (16 x kTileTokens floats) is free here: the cluster ranks
+                // read only their peers' slots, and only before the last cluster barrier.
+                float* tile                          = shared.partial;
+                tile[token0 * kRowsPerCta + gid]           = sum.x * top_scale;
+                tile[token0 * kRowsPerCta + gid + 8]       = sum.z * bottom_scale;
+                tile[(token0 + 1) * kRowsPerCta + gid]     = sum.y * top_scale;
+                tile[(token0 + 1) * kRowsPerCta + gid + 8] = sum.w * bottom_scale;
+            } else if constexpr (PairRows) {
                 if (token0 < live_columns) {
                     output.store_pair(srow0 + gid, token0, sum.x * top_scale, sum.z * bottom_scale);
                 }
@@ -293,6 +355,28 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                     output.store(row0 + gid, token0 + 1, sum.y * top_scale);
                     output.store(row0 + gid + 8, token0 + 1, sum.w * bottom_scale);
                 }
+            }
+        }
+    }
+    if constexpr (kSpreadStores) {
+        __syncthreads();
+        constexpr int kTileElems = kTileTokens * kRowsPerCta;
+        constexpr int kPerThread = (kTileElems + Schedule::kThreads - 1) / Schedule::kThreads;
+        const float* tile        = shared.partial;
+        using Preload            = decltype(output.preload(0, 0));
+        Preload preloaded[kPerThread];
+#pragma unroll
+        for (int i = 0; i < kPerThread; ++i) {
+            const int e = tid + i * Schedule::kThreads;
+            if (e < kTileElems && e / kRowsPerCta < live_columns) {
+                preloaded[i] = output.preload(row0 + e % kRowsPerCta, e / kRowsPerCta);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kPerThread; ++i) {
+            const int e = tid + i * Schedule::kThreads;
+            if (e < kTileElems && e / kRowsPerCta < live_columns) {
+                output.store(row0 + e % kRowsPerCta, e / kRowsPerCta, tile[e], preloaded[i]);
             }
         }
     }

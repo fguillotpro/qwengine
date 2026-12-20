@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "kernels/common/math.h"
 #include "kernels/linear/bf16/bf16_gemv.cuh"
+#include "kernels/linear/bf16/bf16_ksplit_mma.cuh"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/linear_output.cuh"
 #include "kernels/linear/linear_params.h"
@@ -120,6 +121,51 @@ void launch_epilogue(const float* acc, std::int32_t tokens, std::int32_t n,
 
 using EpilogueFn = void (*)(const float*, std::int32_t, std::int32_t, const LinearEpilogueParams&,
                             cudaStream_t);
+
+// Batched verify steps (9..64 rows) of K = 2048 projections with a plain BF16/F32 store: the
+// tensor-core K-split (bf16_ksplit_mma.cuh), one cluster of ClusterK CTAs per 16 rows.
+constexpr std::int32_t kBatchedMmaK = 2048;
+
+template <int TileTokens, int ClusterK, LinearEpilogue Kind>
+void launch_batched_mma(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                        const LinearEpilogueParams& ep, cudaStream_t stream) {
+    using Traits          = EpilogueTraits<Kind>;
+    constexpr int kKWarps = 4;
+    constexpr auto kernel = detail::bf16_ksplit_mma_kernel<kBatchedMmaK, TileTokens, kKWarps,
+                                                           ClusterK, typename Traits::Output>;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim  = dim3(static_cast<unsigned>(div_up(w.n, 16) * ClusterK));
+    cfg.blockDim = dim3(kKWarps * 32);
+    cfg.stream   = stream;
+    cudaLaunchAttribute attrs[2];
+    attrs[0].id               = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = ClusterK;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    attrs[1].id               = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[1].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs    = attrs;
+    cfg.numAttrs = current_device_supports_pdl() ? 2 : 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, x, w.data, int(w.n), int(tokens),
+                                  Traits::make(ep, w.n)));
+}
+
+template <int ClusterK, LinearEpilogue Kind>
+void launch_batched_mma_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                               const LinearEpilogueParams& ep, cudaStream_t stream) {
+    if (tokens <= 16) return launch_batched_mma<16, ClusterK, Kind>(x, tokens, w, ep, stream);
+    if (tokens <= 32) return launch_batched_mma<32, ClusterK, Kind>(x, tokens, w, ep, stream);
+    launch_batched_mma<64, ClusterK, Kind>(x, tokens, w, ep, stream);
+}
+
+// Outputs up to 32 row tiles (gdn.ab, router) split K over 8 CTAs, idx_qk (40 tiles) over 4: at
+// 16/32 rows the router drops 4.2/6.1 us -> 3.8/5.4 us, idx_qk is mixed at 8.
+template <LinearEpilogue Kind>
+void launch_batched(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                    const LinearEpilogueParams& ep, cudaStream_t stream) {
+    if (div_up(w.n, 16) <= 32) return launch_batched_mma_tokens<8, Kind>(x, tokens, w, ep, stream);
+    launch_batched_mma_tokens<4, Kind>(x, tokens, w, ep, stream);
+}
 
 struct Bf16Entry {
     std::int32_t n, k;
@@ -275,6 +321,12 @@ bool linear_bf16_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilo
     return find_entry(n, k, epilogue) != nullptr;
 }
 
+bool linear_bf16_batched_mma(std::int32_t k, LinearEpilogue epilogue) {
+    return k == kBatchedMmaK &&
+           (epilogue == LinearEpilogue::StoreF32 || epilogue == LinearEpilogue::StoreBf16) &&
+           current_device_supports_cluster();
+}
+
 std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,
                                         std::int32_t max_tokens) {
     if (max_tokens <= 0) throw std::invalid_argument("linear_bf16_workspace_bytes: max_tokens <= 0");
@@ -290,7 +342,7 @@ std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEp
 
 void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
-                 std::size_t workspace_bytes, cudaStream_t stream) {
+                 std::size_t workspace_bytes, cudaStream_t stream, bool batched) {
     const auto& e = require_entry(weight.n, weight.k, epilogue.kind);
     if (tokens <= 0) throw std::invalid_argument("linear_bf16: tokens must be positive");
     if (x == nullptr || weight.data == nullptr) {
@@ -300,6 +352,15 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         throw std::invalid_argument("linear_bf16: misaligned input or weight");
     }
     detail::require_epilogue_pointers(epilogue);
+    if (batched && tokens >= kLinearBf16BatchedMinTokens && tokens <= kLinearBf16BatchedMaxTokens &&
+        linear_bf16_batched_mma(weight.k, epilogue.kind)) {
+        if (epilogue.kind == LinearEpilogue::StoreF32) {
+            launch_batched<LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
+        } else {
+            launch_batched<LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
+        }
+        return;
+    }
     if (tokens <= kLinearBf16GemvMaxTokens) {
         e.gemv(x, tokens, weight, epilogue, stream);
         return;

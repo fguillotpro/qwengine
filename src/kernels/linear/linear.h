@@ -136,9 +136,13 @@ std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int3
 
 // out = epilogue(x [tokens][k] . W^T). workspace: device memory, 256-byte aligned, of at least
 // linear_fp8_workspace_bytes(n, k, tokens) bytes (may be null when that is zero).
+// batched: the rows belong to a batched decode/verify step of several sequences (BatchRunner).
+// Shapes with batched schedules then use them on A16 FP8 weights (wider K-split tiles instead of
+// the prefill GEMM above 16 rows); single-sequence steps and prefill keep the 2.1 dispatch.
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,
                 const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
-                cudaStream_t stream, Fp8LinearPath path = Fp8LinearPath::Auto);
+                cudaStream_t stream, Fp8LinearPath path = Fp8LinearPath::Auto,
+                bool batched = false);
 
 // ---------------------------------------------------------------------------------------------
 // BF16 weights.
@@ -168,10 +172,18 @@ bool linear_bf16_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilo
 std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,
                                         std::int32_t max_tokens);
 
-// out = epilogue(x [tokens][k] . W^T). `cublas` may be null when tokens <= 16.
+// Batched verify steps of kLinearBf16BatchedMinTokens..kLinearBf16BatchedMaxTokens rows (`batched`
+// below) run K = 2048 projections with a BF16/F32 store (router, gdn.ab, idx_qk) on a tensor-core
+// K-split over thread-block clusters (sm_90+) instead of the GEMV / cuBLASLt: no workspace.
+inline constexpr std::int32_t kLinearBf16BatchedMinTokens = 9;
+inline constexpr std::int32_t kLinearBf16BatchedMaxTokens = 64;
+bool linear_bf16_batched_mma(std::int32_t k, LinearEpilogue epilogue);
+
+// out = epilogue(x [tokens][k] . W^T). `cublas` may be null when tokens <= 16 (or the batched
+// path covers the step).
 void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
-                 std::size_t workspace_bytes, cudaStream_t stream);
+                 std::size_t workspace_bytes, cudaStream_t stream, bool batched = false);
 
 // On-GPU startup quantization helpers.
 void quantize_bf16_to_fp8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,

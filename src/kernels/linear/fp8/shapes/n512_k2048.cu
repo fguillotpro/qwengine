@@ -34,5 +34,12 @@ void launch_a16(const Fp8Call& call) {
 const Fp8ShapeEntry kFp8N512K2048{
     512, 2048, kKind, launch_a16,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Fp8Block64>,
-    256};
+    256, nullptr, nullptr, kFp8AutoNeverA8, nullptr, nullptr,
+    // Batched verify steps (the context kv_proj of B x W rows): at 17..32 rows a 4-CTA cluster
+    // K-split, 128 CTAs instead of 16 32 x 32 GEMM tiles. In-model (CUPTI) at 32 rows: 5.6 us vs
+    // 17.6-17.9 us; at 9..16 rows the 32-CTA K-split stays (6.1-6.4 us vs 9.3 us clustered).
+    launch_fp8_a16_batched<launch_a16, launch_a16,
+                           launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<8, 32, 1, 4>>,
+                           launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<8, 32, 1, 4>>,
+                           launch_a16>};
 } // namespace qwengine::kernels::detail

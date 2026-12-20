@@ -119,7 +119,7 @@ std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int3
 
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,
                 const LinearEpilogueParams& epilogue, void* workspace, std::size_t workspace_bytes,
-                cudaStream_t stream, Fp8LinearPath path) {
+                cudaStream_t stream, Fp8LinearPath path, bool batched) {
     const auto* shape_ptr = find_shape(weight.n, weight.k, epilogue.kind);
     if (shape_ptr == nullptr) {
         const auto& any = require_shape(weight.n, weight.k);
@@ -233,6 +233,8 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     if (use_a8) {
         call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
         shape.a8(call);
+    } else if (batched && shape.a16_batched != nullptr) {
+        shape.a16_batched(call);
     } else {
         shape.a16(call);
     }

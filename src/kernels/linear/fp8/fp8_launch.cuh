@@ -88,14 +88,40 @@ void launch_fp8_ksplit(const Fp8Call& call) {
     static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
-    CUDA_CHECK(pdl_launch(fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
-                                                    typename Traits::Output, true, Traits::kPair, Int8>,
-                          dim3(kBlocks), dim3(Schedule::kThreads), 0, call.stream, call.x, call.codes,
-                          call.scales, output, int(call.tokens)));
+    constexpr auto kernel = fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
+                                                      typename Traits::Output, true, Traits::kPair, Int8>;
+    if constexpr (Schedule::kClusterK > 1) {
+        // Clusters of kClusterK consecutive CTAs (one row tile), programmatic dependent; GPUs
+        // without thread-block clusters run the same schedule unclustered.
+        if (!current_device_supports_cluster()) {
+            return launch_fp8_ksplit<Geometry, Kind, TileTokens, typename Schedule::Unclustered,
+                                     Int8>(call);
+        }
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim  = dim3(kBlocks * Schedule::kClusterK);
+        cfg.blockDim = dim3(Schedule::kThreads);
+        cfg.stream   = call.stream;
+        cudaLaunchAttribute attrs[2];
+        attrs[0].id               = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim.x = Schedule::kClusterK;
+        attrs[0].val.clusterDim.y = 1;
+        attrs[0].val.clusterDim.z = 1;
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs    = attrs;
+        cfg.numAttrs = current_device_supports_pdl() ? 2 : 1;
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, call.x, call.codes, call.scales, output,
+                                      int(call.tokens)));
+    } else {
+        CUDA_CHECK(pdl_launch(kernel, dim3(kBlocks), dim3(Schedule::kThreads), 0, call.stream,
+                              call.x, call.codes, call.scales, output, int(call.tokens)));
+    }
 }
 
-// Tiled A16 BF16 MMA for any epilogue (pairs, 4-row groups, elementwise).
-template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens, bool Int8 = false>
+// Tiled A16 BF16 MMA for any epilogue (pairs, 4-row groups, elementwise). Pdl: a programmatic
+// dependent launch (batched decode/verify steps).
+template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens, bool Int8 = false,
+          bool Pdl = false>
 void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     using Traits         = EpilogueTraits<Kind>;
     constexpr bool kPair = Traits::kPair;
@@ -103,7 +129,8 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
                                     Fp8SwiGluRows<Schedule::kBlockRows / 2, Geometry::kOutputRows / 2>,
                                     Fp8GemvIdentityRows>;
     using Output          = typename Traits::Output;
-    constexpr auto kernel = fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Output, Rows, kPair, Int8>;
+    constexpr auto kernel =
+        fp8_a16_gemm_mma_kernel<Geometry, Schedule, FullTokens, Output, Rows, kPair, Int8, Pdl>;
     constexpr int row_tiles = Geometry::kOutputRows / Schedule::kBlockRows;
     static_assert(Schedule::kRowFast || row_tiles <= 65535);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
@@ -115,10 +142,17 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     const unsigned token_tiles = static_cast<unsigned>(div_up(call.tokens, Schedule::kBlockTokens));
     const dim3 grid = Schedule::kRowFast ? dim3(row_tiles, token_tiles, 1U)
                                          : dim3(token_tiles, row_tiles, 1U);
-    kernel<<<grid, Schedule::kThreads, Schedule::kSharedBytes, call.stream>>>(
-        call.x, call.codes, call.scales, Traits::make(*call.epilogue, Geometry::kOutputRows),
-        call.tokens, Rows{});
-    CUDA_CHECK(cudaGetLastError());
+    if constexpr (Pdl) {
+        CUDA_CHECK(pdl_launch(kernel, grid, dim3(Schedule::kThreads), Schedule::kSharedBytes,
+                              call.stream, call.x, call.codes, call.scales,
+                              Traits::make(*call.epilogue, Geometry::kOutputRows), call.tokens,
+                              Rows{}));
+    } else {
+        kernel<<<grid, Schedule::kThreads, Schedule::kSharedBytes, call.stream>>>(
+            call.x, call.codes, call.scales, Traits::make(*call.epilogue, Geometry::kOutputRows),
+            call.tokens, Rows{});
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 template <class Geometry, LinearEpilogue Kind, class Schedule, bool Int8 = false>
@@ -129,6 +163,36 @@ void launch_fp8_a16_gemm(const Fp8Call& call) {
         launch_fp8_a16_gemm_tiles<Geometry, Kind, Schedule, true, Int8>(call);
     } else {
         launch_fp8_a16_gemm_tiles<Geometry, Kind, Schedule, false, Int8>(call);
+    }
+}
+
+// Schedule with weight codes two K tiles ahead in registers (same shared stages, MMA order and
+// results as the depth-1 schedule).
+template <class Schedule>
+struct Fp8A16WeightPrefetch2;
+template <int BM, int BN, int BK, int WM, int WN, int Stages, int MinBlocks, Cache WeightCache,
+          Cache ActivationCache, bool RowFast, int WeightPrefetch>
+struct Fp8A16WeightPrefetch2<Fp8A16GemmSchedule<BM, BN, BK, WM, WN, Stages, MinBlocks, WeightCache,
+                                                ActivationCache, RowFast, WeightPrefetch>> {
+    using type = Fp8A16GemmSchedule<BM, BN, BK, WM, WN, Stages, MinBlocks, WeightCache,
+                                    ActivationCache, RowFast, 2>;
+};
+
+// launch_fp8_a16_gemm as a programmatic dependent launch: the batched decode/verify slots, whose
+// neighbours in the step are PDL kernels too (so the GEMM's first weights overlap the previous
+// kernel's tail and the next kernel launches behind the GEMM). At 9..64 rows the tiles walk K
+// latency-bound, so weight codes are fetched two K tiles ahead (in-model, CUPTI, 16 / 32 rows:
+// GR up 8192x256 3.0 -> 2.0-2.2 / 2.9-3.5 -> 2.5 us, shared down 2048x512 12.0-13.2 ->
+// 10.5-11.1 / 13.8-14.4 -> 11.6-12.1 us; bit-identical).
+template <class Geometry, LinearEpilogue Kind, class Schedule>
+void launch_fp8_a16_gemm_pdl(const Fp8Call& call) {
+    using Prefetched = typename Fp8A16WeightPrefetch2<Schedule>::type;
+    static_assert((Geometry::kOutputRows % Schedule::kBlockRows) == 0);
+    static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
+    if ((call.tokens % Schedule::kBlockTokens) == 0) {
+        launch_fp8_a16_gemm_tiles<Geometry, Kind, Prefetched, true, false, true>(call);
+    } else {
+        launch_fp8_a16_gemm_tiles<Geometry, Kind, Prefetched, false, false, true>(call);
     }
 }
 
@@ -162,6 +226,32 @@ void launch_fp8_a16_narrow(const Fp8Call& call) {
     }
     launch_fp8_a16_any<Geometry, Kind, Small, Fp8A16GemmTile32, Fp8A16GemmTile128, 256, Int8>(call);
 }
+
+// Batched decode/verify steps (BatchRunner: rows of several sequences, T = 9..64): one launcher
+// per row range, picked per shape from measured timings with weights streamed from DRAM; A16
+// (the shape's ordinary a16) at T <= 8 and above 64.
+template <Fp8LaunchFn A16, Fp8LaunchFn To16, Fp8LaunchFn To24, Fp8LaunchFn To32, Fp8LaunchFn To64>
+void launch_fp8_a16_batched(const Fp8Call& call) {
+    const std::int32_t t = call.tokens;
+    if (t <= 8 || t > 64) return A16(call);
+    if (t <= 16) return To16(call);
+    if (t <= 24) return To24(call);
+    if (t <= 32) return To32(call);
+    To64(call);
+}
+
+// Batched-step tiles: 16- and 32-token GEMM tiles with a 128-wide K step (weight-streaming bound
+// at these widths, so the smallest token tile that still feeds the MMAs wins), and the K-split
+// MMA with 24/32-token activation tiles for the narrow-N shapes.
+using Fp8A16GemmTile32x16K128 = Fp8A16GemmSchedule<32, 16, 128, 16, 8, 2, 4>;
+using Fp8A16GemmTile64x16K128 = Fp8A16GemmSchedule<64, 16, 128, 32, 8, 2, 4>;
+using Fp8A16GemmTile64x32K128 = Fp8A16GemmSchedule<64, 32, 128, 32, 16, 2, 2>;
+using Fp8A16GemmTile64x32     = Fp8A16GemmSchedule<64, 32, 64, 32, 16, 2, 2>;
+template <int KW, int TileTokens, int Stages, int ClusterK = 1>
+using Fp8A16KSplitBatched =
+    Fp8A16KSplitSchedule<KW, TileTokens, 1, Fp8A16KSplitCache::Default,
+                         Fp8A16KSplitCache::Streaming, Fp8A16KSplitActivationStage::ActiveOnly,
+                         Stages, ClusterK, true>;
 
 template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens,
           Fp8MmaMode Mode = Fp8MmaMode::Fp8>

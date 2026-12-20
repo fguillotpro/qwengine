@@ -114,13 +114,15 @@ template <int KWarps, int TileTokens, int MinBlocksPerSm,
           Fp8A16KSplitCache ActivationCache           = Fp8A16KSplitCache::Default,
           Fp8A16KSplitCache WeightCache               = Fp8A16KSplitCache::Streaming,
           Fp8A16KSplitActivationStage ActivationStage = Fp8A16KSplitActivationStage::ActiveOnly,
-          int Stages                                  = 1>
+          int Stages = 1, int ClusterK = 1, bool BatchedEpilogue = false>
 struct Fp8A16KSplitSchedule {
     static_assert(KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(TileTokens == 8 || TileTokens == 16 || TileTokens == 24 || TileTokens == 32 ||
                   TileTokens == 40 || TileTokens == 48);
     static_assert(MinBlocksPerSm > 0);
     static_assert(Stages >= 1);
+    // ClusterK CTAs (a thread-block cluster, sm_90+) share sixteen rows, each over K / ClusterK.
+    static_assert(ClusterK == 1 || ClusterK == 2 || ClusterK == 4 || ClusterK == 8);
 
     static constexpr int kKWarps            = KWarps;
     static constexpr int kTileTokens        = TileTokens;
@@ -129,6 +131,14 @@ struct Fp8A16KSplitSchedule {
     static constexpr auto kWeightCache      = WeightCache;
     static constexpr auto kActivationStage  = ActivationStage;
     static constexpr int kStages            = Stages;
+    static constexpr int kClusterK          = ClusterK;
+    // Batched-step launchers only (Fp8A16KSplitBatched): read-modify-write outputs are stored by
+    // every thread through shared memory. Single-request and prefill tiles keep warp 0's
+    // element-by-element epilogue.
+    static constexpr bool kBatchedEpilogue  = BatchedEpilogue;
+    using Unclustered = Fp8A16KSplitSchedule<KWarps, TileTokens, MinBlocksPerSm, ActivationCache,
+                                             WeightCache, ActivationStage, Stages, 1,
+                                             BatchedEpilogue>;
     static constexpr int kThreads           = KWarps * 32;
     static constexpr int kTileKPerWarp      = 64;
     static constexpr int kGroupK            = KWarps * kTileKPerWarp;
