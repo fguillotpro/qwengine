@@ -533,7 +533,7 @@ void Engine::Impl::start_runtime() {
         // snapshots for multi-turn agentic / tool-calling reuse.
         snapshot_slots = 32;
     }
-    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
+    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
     if (integrated == 0) {
         sessions_->preallocate(rt_->snapshot_bytes());
     }
