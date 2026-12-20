@@ -3,18 +3,19 @@
 // Session snapshots for prompt-prefix reuse across requests (single sequence).
 //
 // The engine tracks the token sequence `seq` whose state the runtime holds: every prompt token
-// plus every generated token, including the not-yet-processed pending anchor (the MTP KV of the
-// last processed position was built with it). A snapshot taken at position p holds the
-// non-position-addressed state after seq[0..p); the position-addressed KV/indexer caches stay
-// valid for positions < p while seq[0..p] is unchanged.
+// plus every generated token, including the not-yet-processed pending anchor (with an MTP layer,
+// the MTP KV of the last processed position was built with it). A snapshot taken at position p
+// holds the non-position-addressed state after seq[0..p); the position-addressed KV/indexer caches
+// stay valid for positions < p while seq[0..p) is unchanged (seq[0..p] with an MTP layer).
 //
 // Invariant: every stored snapshot matches the current `seq` prefix. Whenever the sequence is
 // rewound to position p (restore or reset), snapshots above p are dropped.
 //
 // Reuse rule for a new prompt with longest common prefix L against `seq`: restore the snapshot
-// with the largest position p <= min(L - 1, prompt_len - 1) (strictly below L: token p must be
-// unchanged because the MTP KV at p - 1 was built with it; at least one prompt token must be
-// prefilled to produce logits).
+// with the largest position p <= min(L, prompt_len - 1). The snapshot's state covers seq[0..p),
+// which the prompt shares, and at least one prompt token must be prefilled to produce logits.
+// With an MTP layer (MTP or DMTP drafting) the MTP KV at p - 1 was built with token p, so token p
+// must be unchanged too: p <= min(L - 1, prompt_len - 1).
 
 #include "core/arena.h"
 #include "io/ple_store.h"
@@ -41,14 +42,20 @@ inline constexpr std::int32_t kSnapshotInterval = 2048;
 [[nodiscard]] std::size_t common_prefix(std::span<const std::int32_t> a,
                                         std::span<const std::int32_t> b) noexcept;
 
-// Index of the snapshot to restore (largest position <= min(lcp - 1, prompt_len - 1), position
-// > 0), or nullopt.
+// Largest snapshot position a prompt may reuse under the reuse rule: min(lcp, prompt_len - 1), or
+// min(lcp - 1, prompt_len - 1) with an MTP layer; 0 when none.
+[[nodiscard]] std::size_t reuse_limit(std::size_t lcp, std::size_t prompt_len,
+                                      bool mtp_layer) noexcept;
+
+// Index of the snapshot to restore (largest position in (0, reuse_limit]), or nullopt.
 [[nodiscard]] std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positions,
-                                                         std::size_t lcp, std::size_t prompt_len);
+                                                         std::size_t lcp, std::size_t prompt_len,
+                                                         bool mtp_layer);
 
 class SessionStore {
 public:
-    explicit SessionStore(std::uint32_t slots);
+    // `mtp_layer`: the runtime runs an MTP layer (MTP or DMTP drafting); see the reuse rule.
+    explicit SessionStore(std::uint32_t slots, bool mtp_layer = false);
     ~SessionStore();
     SessionStore(const SessionStore&)            = delete;
     SessionStore& operator=(const SessionStore&) = delete;
@@ -182,6 +189,7 @@ public:
 
 private:
     std::uint32_t slots_;
+    bool mtp_layer_;
     std::uint64_t clock_          = 0;
     std::uint64_t next_branch_id_ = 1;
     std::size_t branch_budget_bytes_ = 0;

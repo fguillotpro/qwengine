@@ -72,7 +72,8 @@ std::string disk_filename(std::uint64_t fp, std::uint64_t prefix_hash, std::int3
 
 } // namespace
 
-SessionStore::SessionStore(std::uint32_t slots) : slots_(slots) {
+SessionStore::SessionStore(std::uint32_t slots, bool mtp_layer)
+    : slots_(slots), mtp_layer_(mtp_layer) {
     branch_budget_bytes_ = slots_ > 0 ? kDefaultBranchBudgetBytes : 0;
     if (const char* env = std::getenv("QWENGINE_BRANCH_CACHE_MB")) {
         const long mb        = std::atol(env);
@@ -119,10 +120,17 @@ std::size_t common_prefix(std::span<const std::int32_t> a,
     return i;
 }
 
+std::size_t reuse_limit(std::size_t lcp, std::size_t prompt_len, bool mtp_layer) noexcept {
+    const std::size_t need = mtp_layer ? 1 : 0;
+    if (lcp <= need || prompt_len == 0) return 0;
+    return std::min(lcp - need, prompt_len - 1);
+}
+
 std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positions,
-                                           std::size_t lcp, std::size_t prompt_len) {
-    if (lcp == 0 || prompt_len == 0) return std::nullopt;
-    const std::size_t limit = std::min(lcp - 1, prompt_len - 1);
+                                           std::size_t lcp, std::size_t prompt_len,
+                                           bool mtp_layer) {
+    const std::size_t limit = reuse_limit(lcp, prompt_len, mtp_layer);
+    if (limit == 0) return std::nullopt;
     std::optional<std::size_t> best;
     for (std::size_t i = 0; i < positions.size(); ++i) {
         const std::int32_t p = positions[i];
@@ -136,7 +144,7 @@ std::int32_t SessionStore::preview_live_reuse(std::size_t lcp, std::size_t promp
     std::vector<std::int32_t> positions;
     positions.reserve(entries_.size());
     for (const Entry& e : entries_) positions.push_back(e.position);
-    const auto index = select_snapshot(positions, lcp, prompt_len);
+    const auto index = select_snapshot(positions, lcp, prompt_len, mtp_layer_);
     return index ? entries_[*index].position : 0;
 }
 
@@ -146,7 +154,7 @@ std::int32_t SessionStore::restore_best(model::ModelRuntime& rt, std::size_t lcp
     std::vector<std::int32_t> positions;
     positions.reserve(entries_.size());
     for (const Entry& e : entries_) positions.push_back(e.position);
-    const auto index = select_snapshot(positions, lcp, prompt_len);
+    const auto index = select_snapshot(positions, lcp, prompt_len, mtp_layer_);
     if (!index) return 0;
     Entry& entry   = entries_[*index];
     entry.last_use = ++clock_;
@@ -160,9 +168,8 @@ SessionStore::find_best_branch(std::span<const std::int32_t> prompt) const {
     if (branches_.empty() || prompt.size() <= 1) return std::nullopt;
     std::optional<BranchMatch> best;
     for (const Branch& b : branches_) {
-        const std::size_t lcp = common_prefix(b.tokens, prompt);
-        if (lcp == 0) continue;
-        const std::size_t limit = std::min(lcp - 1, prompt.size() - 1);
+        const std::size_t limit =
+            reuse_limit(common_prefix(b.tokens, prompt), prompt.size(), mtp_layer_);
         if (b.position <= 0 || static_cast<std::size_t>(b.position) > limit) continue;
         if (!best || b.position > best->position) {
             best = BranchMatch{b.id, b.position};
@@ -518,9 +525,8 @@ SessionStore::find_best_disk(std::span<const std::int32_t> prompt) const {
     if (!disk_enabled_ || disk_entries_.empty() || prompt.size() <= 1) return std::nullopt;
     std::optional<BranchMatch> best;
     for (const DiskEntry& e : disk_entries_) {
-        const std::size_t lcp = common_prefix(e.tokens, prompt);
-        if (lcp == 0) continue;
-        const std::size_t limit = std::min(lcp - 1, prompt.size() - 1);
+        const std::size_t limit =
+            reuse_limit(common_prefix(e.tokens, prompt), prompt.size(), mtp_layer_);
         if (e.position <= 0 || static_cast<std::size_t>(e.position) > limit) continue;
         if (!best || e.position > best->position) {
             best = BranchMatch{e.id, e.position};
