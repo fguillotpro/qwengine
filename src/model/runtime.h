@@ -212,12 +212,12 @@ private:
     DmtpWeights dmtp_weights_;
     LoopWeights loop_weights_;
     std::unique_ptr<VisionEncoder> vision_encoder_;
-    DeviceBuffer vision_embed_buf_;
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;
     kernels::PleDeviceTable ple_device_table_{};
     struct SequenceSlot {
         std::unique_ptr<ModelState> state;
+        DeviceBuffer vision_embed_buf;
         io::NgramHistory history{};
         int32_t position   = 0;
         int32_t rope_delta = 0;

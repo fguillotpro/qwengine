@@ -156,6 +156,12 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
             throw std::invalid_argument("--slots must be in [1,16]");
         }
         options.sequence_slots = slots;
+    } else if (arg == "--max-active") {
+        const std::uint32_t ma = parse_u32(value("--max-active"), "max-active");
+        if (ma < 1 || ma > 16) {
+            throw std::invalid_argument("--max-active must be in [1,16]");
+        }
+        options.max_active = ma;
     } else if (arg == "--kv-cache-dir") {
         options.kv_cache_dir = value("--kv-cache-dir");
     } else if (arg == "--kv-cache-max-gb") {
@@ -212,6 +218,12 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.sequence_slots < 1 || options.sequence_slots > 16) {
         throw std::invalid_argument("--slots must be in [1,16]");
     }
+    if (options.max_active < 1 || options.max_active > 16) {
+        throw std::invalid_argument("--max-active must be in [1,16]");
+    }
+    if (options.max_active > options.sequence_slots) {
+        throw std::invalid_argument("--max-active cannot exceed --slots");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -233,6 +245,7 @@ std::string engine_flags_usage() {
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
            "  --slots N                 VRAM-resident sequence slots [1,16] (default 1)\n"
+           "  --max-active N            max interleaved active requests [1,slots] (default 1)\n"
            "  --kv-cache-dir PATH       persist KV prefix snapshots on disk across restarts (off by default)\n"
            "  --kv-cache-max-gb N       max disk KV prefix cache size in GiB [1,1024] (default 8)\n"
            "  --device N                CUDA device (default 0)\n"
