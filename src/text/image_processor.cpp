@@ -12,7 +12,21 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define RTLD_LAZY 0
+#define RTLD_LOCAL 0
+static void* dlopen(const char*, int) { return LoadLibraryA("libwebp.dll"); }
+static void* dlsym(void* h, const char* s) { return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(h), s)); }
+#else
 #include <dlfcn.h>
+#endif
 #include <list>
 #include <mutex>
 #include <stdexcept>
