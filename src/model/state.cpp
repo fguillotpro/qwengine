@@ -181,7 +181,7 @@ Layout layout(const StateOptions& o) {
   }
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
   l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap);
-  l.indexer_bytes = kernels::indexer_state_bytes(cap);
+  l.indexer_bytes = kernels::indexer_state_bytes(cap, o.idx_keys);
   for (int i = 0; i < l.num_qsa; ++i) {
     l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
     l.indexer[std::size_t(i)] = off; off = align_up(off + l.indexer_bytes);
@@ -386,8 +386,9 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
   for (int i = 0; i < l.num_qsa; ++i) {
     for (const auto& p : planes)
       if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
-    // Block keys: one 128-wide bf16 row per 4 tokens, after the 16-entry raw-key ring.
-    const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
+    // Block keys: one 128-wide bf16 (E4M3, NVFP4) key per 4 tokens, after the 16-entry raw-key
+    // ring (NVFP4: 1152-byte groups of 16 keys, i.e. per 64-token page).
+    const std::size_t keys = std::size_t(cap / 4) * kernels::indexer_key_bytes(options.idx_keys);
     regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2), keys, keys / std::size_t(cap)});
   }
   if (options.has_dmtp) {
@@ -453,7 +454,9 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     auto* ix = base + l.indexer[std::size_t(i)];
     q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(ix + align_up(16 * 128 * 2));
-    if (align_up(16 * 128 * 2) + std::size_t(capacity_ / 4) * 128 * 2 > l.indexer_bytes)
+    q.idx_keys = options.idx_keys;
+    const std::size_t key_bytes = kernels::indexer_key_bytes(options.idx_keys);
+    if (align_up(16 * 128 * 2) + std::size_t(capacity_ / 4) * key_bytes > l.indexer_bytes)
       throw std::logic_error("indexer state layout does not fit indexer_state_bytes");
   }
   ple_state_ = reinterpret_cast<__nv_bfloat16*>(base + l.ple);
