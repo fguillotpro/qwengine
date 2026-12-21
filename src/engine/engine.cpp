@@ -1917,6 +1917,9 @@ void Engine::Impl::run_concurrent() {
                     sync_shared_active();
                 }
             } catch (...) {
+                // v2.2 concurrent path (admit_waiting): same stale-error class as the
+                // sequential run loop — drain before failing the request.
+                (void)cudaGetLastError();
                 next_rq->fail(std::current_exception());
                 publish_stats();
             }
@@ -1940,6 +1943,10 @@ void Engine::Impl::run_concurrent() {
                 retired = step_decode(ar);
             }
         } catch (...) {
+            // v2.2 concurrent path (step_prefill/step_decode failure): drain the stale
+            // CUDA error before cleanup; the next step's bare CUDA_CHECK sites would
+            // abort uncatchably on it.
+            (void)cudaGetLastError();
             auto& sc = slot_ctx_[static_cast<std::size_t>(ar.slot)];
             sc.seq.clear();
             sc.seq_vision.clear();

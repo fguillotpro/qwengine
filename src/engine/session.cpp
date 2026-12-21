@@ -449,6 +449,9 @@ bool SessionStore::take_async(model::ModelRuntime& rt) {
                 try {
                     buffer = std::make_unique<PinnedHostBuffer>(rt.snapshot_bytes());
                 } catch (const std::exception& error) {
+                    // The failed cudaMallocHost left the thread's error register dirty;
+                    // this path swallows the failure, so drain it here.
+                    (void)cudaGetLastError();
                     spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
                     return false;
                 }
@@ -496,6 +499,9 @@ bool SessionStore::take_staged_async(model::ModelRuntime& rt) {
                 try {
                     buffer = std::make_unique<PinnedHostBuffer>(rt.snapshot_bytes());
                 } catch (const std::exception& error) {
+                    // The failed cudaMallocHost left the thread's error register dirty;
+                    // this path swallows the failure, so drain it here.
+                    (void)cudaGetLastError();
                     spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
                     return false;
                 }
