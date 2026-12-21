@@ -392,6 +392,156 @@ void test_gr_norm_down_equivalence() {
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
 }
 
+void test_gr_down_ksplit_equivalence() {
+    // Batched GR down (gr_norm + gr_down_ksplit) against gr_norm + linear_fp8(256, 8192,
+    // SiluQuarter) at 9..64 rows: only FP32 summation orders differ. Run twice per T to check
+    // the self-resetting tile counters, and once more after T = 64 at a smaller T.
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> ndist(0.0f, 0.5f);
+    constexpr int kMaxT = kGrDownKSplitMaxTokens;
+    std::vector<float> h_X(std::size_t(kMaxT) * dims::kStreamHidden);
+    std::vector<float> h_norm(dims::kStreamHidden);
+    std::vector<__nv_bfloat16> h_inj(std::size_t(dims::kStreams) * dims::kStreamHidden);
+    std::vector<__nv_bfloat16> h_down_bf16(std::size_t(dims::kGrLowRank) * dims::kStreamHidden);
+    for (auto& v : h_X) v = ndist(rng);
+    for (auto& v : h_norm) v = 1.0f + 0.1f * ndist(rng);
+    for (auto& v : h_inj) v = __float2bfloat16(0.05f * ndist(rng));
+    for (auto& v : h_down_bf16) v = __float2bfloat16(0.03f * ndist(rng));
+    DeviceBuffer d_X(h_X.size() * sizeof(float));
+    DeviceBuffer d_norm(h_norm.size() * sizeof(float));
+    DeviceBuffer d_inj(h_inj.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer d_down_bf16(h_down_bf16.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer d_codes(std::size_t(dims::kGrLowRank) * dims::kStreamHidden);
+    DeviceBuffer d_scales(std::size_t(dims::kGrLowRank) * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_X.p, h_X.data(), d_X.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm.p, h_norm.data(), d_norm.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), d_inj.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_down_bf16.p, h_down_bf16.data(), d_down_bf16.bytes, cudaMemcpyHostToDevice));
+    quantize_bf16_to_fp8_row(static_cast<const __nv_bfloat16*>(d_down_bf16.p), dims::kGrLowRank,
+                             dims::kStreamHidden, static_cast<uint8_t*>(d_codes.p),
+                             static_cast<__nv_bfloat16*>(d_scales.p), nullptr);
+    const Fp8RowWeight w{static_cast<const uint8_t*>(d_codes.p),
+                         static_cast<const __nv_bfloat16*>(d_scales.p), dims::kGrLowRank,
+                         dims::kStreamHidden};
+    DeviceBuffer d_Xn(std::size_t(kMaxT) * dims::kStreamHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_i(std::size_t(kMaxT) * dims::kStreams * sizeof(float));
+    DeviceBuffer d_r1(std::size_t(kMaxT) * dims::kGrLowRankPadded * sizeof(__nv_bfloat16));
+    DeviceBuffer d_r2(std::size_t(kMaxT) * dims::kGrLowRankPadded * sizeof(__nv_bfloat16));
+    DeviceBuffer d_ks(gr_down_ksplit_workspace_bytes(kMaxT));
+    d_ks.fill(0);
+    const std::size_t ws_bytes = linear_fp8_workspace_bytes(dims::kGrLowRank, dims::kStreamHidden, kMaxT);
+    DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+    double worst = 0.0;
+    for (const int T : {9, 16, 17, 24, 32, 33, 40, 64, 20}) {
+        for (int rep = 0; rep < 2; ++rep) {
+            d_r1.fill(0);
+            d_r2.fill(0);
+            gr_norm(static_cast<const float*>(d_X.p), T, static_cast<const float*>(d_norm.p),
+                    static_cast<const __nv_bfloat16*>(d_inj.p), static_cast<__nv_bfloat16*>(d_Xn.p),
+                    static_cast<float*>(d_i.p), nullptr, /*pdl=*/true);
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_Xn.p), T, w,
+                       linear_silu_quarter(static_cast<__nv_bfloat16*>(d_r1.p)), d_ws.p, d_ws.bytes,
+                       nullptr);
+            gr_down_ksplit(static_cast<const __nv_bfloat16*>(d_Xn.p), T,
+                           static_cast<const uint8_t*>(d_codes.p),
+                           static_cast<const __nv_bfloat16*>(d_scales.p), d_ks.p,
+                           static_cast<__nv_bfloat16*>(d_r2.p), nullptr);
+            std::vector<__nv_bfloat16> h_r1(std::size_t(kMaxT) * dims::kGrLowRankPadded);
+            std::vector<__nv_bfloat16> h_r2(h_r1.size());
+            CUDA_CHECK(cudaMemcpy(h_r1.data(), d_r1.p, d_r1.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_r2.data(), d_r2.p, d_r2.bytes, cudaMemcpyDeviceToHost));
+            double err = 0.0, ref = 0.0;
+            for (std::size_t i = 0; i < h_r1.size(); ++i) {
+                const double a = __bfloat162float(h_r1[i]);
+                const double b = __bfloat162float(h_r2[i]);
+                if (i >= std::size_t(T) * dims::kGrLowRankPadded)
+                    require(b == 0.0, "gr_down_ksplit wrote rows beyond T");
+                err += (a - b) * (a - b);
+                ref += a * a;
+            }
+            const double rel = std::sqrt(err / ref);
+            worst = std::max(worst, rel);
+            require(rel < 1e-2, "gr_down_ksplit equivalence failed");
+        }
+    }
+    std::vector<unsigned> h_cnt(16);
+    CUDA_CHECK(cudaMemcpy(h_cnt.data(), d_ks.p, h_cnt.size() * sizeof(unsigned), cudaMemcpyDeviceToHost));
+    for (const unsigned c : h_cnt) require(c == 0, "gr_down_ksplit left a tile counter set");
+    std::cout << "  gr_down_ksplit vs gr_norm + linear_fp8 at 9..64 rows: worst rel_rmse=" << worst << "\n";
+}
+
+void test_gr_norm_split_exact() {
+    // Batched steps: gr_norm(split) + gr_down_ksplit(inject) must give gr_norm's Xn and inj bit for
+    // bit, and the same r as gr_down_ksplit without the inject CTAs.
+    std::mt19937 rng(4321);
+    std::normal_distribution<float> ndist(0.0f, 0.5f);
+    constexpr int kMaxT = kGrDownKSplitMaxTokens;
+    std::vector<float> h_X(std::size_t(kMaxT) * dims::kStreamHidden);
+    std::vector<float> h_norm(dims::kStreamHidden);
+    std::vector<__nv_bfloat16> h_inj(std::size_t(dims::kStreams) * dims::kStreamHidden);
+    std::vector<__nv_bfloat16> h_down_bf16(std::size_t(dims::kGrLowRank) * dims::kStreamHidden);
+    for (std::size_t i = 0; i < h_X.size(); ++i) h_X[i] = ndist(rng) * (1.0f + float(i % 7));
+    for (auto& v : h_norm) v = 1.0f + 0.1f * ndist(rng);
+    for (auto& v : h_inj) v = __float2bfloat16(0.05f * ndist(rng));
+    for (auto& v : h_down_bf16) v = __float2bfloat16(0.03f * ndist(rng));
+    DeviceBuffer d_X(h_X.size() * sizeof(float));
+    DeviceBuffer d_norm(h_norm.size() * sizeof(float));
+    DeviceBuffer d_inj(h_inj.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer d_down_bf16(h_down_bf16.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer d_codes(std::size_t(dims::kGrLowRank) * dims::kStreamHidden);
+    DeviceBuffer d_scales(std::size_t(dims::kGrLowRank) * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_X.p, h_X.data(), d_X.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm.p, h_norm.data(), d_norm.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), d_inj.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_down_bf16.p, h_down_bf16.data(), d_down_bf16.bytes, cudaMemcpyHostToDevice));
+    quantize_bf16_to_fp8_row(static_cast<const __nv_bfloat16*>(d_down_bf16.p), dims::kGrLowRank,
+                             dims::kStreamHidden, static_cast<uint8_t*>(d_codes.p),
+                             static_cast<__nv_bfloat16*>(d_scales.p), nullptr);
+    const auto* X     = static_cast<const float*>(d_X.p);
+    const auto* norm  = static_cast<const float*>(d_norm.p);
+    const auto* inj_w = static_cast<const __nv_bfloat16*>(d_inj.p);
+    const auto* codes = static_cast<const uint8_t*>(d_codes.p);
+    const auto* scl   = static_cast<const __nv_bfloat16*>(d_scales.p);
+    const std::size_t xn_bytes = std::size_t(kMaxT) * dims::kStreamHidden * sizeof(__nv_bfloat16);
+    const std::size_t r_bytes  = std::size_t(kMaxT) * dims::kGrLowRankPadded * sizeof(__nv_bfloat16);
+    DeviceBuffer d_Xn1(xn_bytes), d_Xn2(xn_bytes), d_Xn3(xn_bytes);
+    DeviceBuffer d_i1(std::size_t(kMaxT) * dims::kStreams * sizeof(float)), d_i2(d_i1.bytes);
+    DeviceBuffer d_r1(r_bytes), d_r2(r_bytes);
+    DeviceBuffer d_ks(gr_down_ksplit_workspace_bytes(kMaxT));
+    d_ks.fill(0);
+    auto same = [](const DeviceBuffer& a, const DeviceBuffer& b, std::size_t bytes) {
+        std::vector<unsigned char> ha(bytes), hb(bytes);
+        CUDA_CHECK(cudaMemcpy(ha.data(), a.p, bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hb.data(), b.p, bytes, cudaMemcpyDeviceToHost));
+        return ha == hb;
+    };
+    for (const int T : {1, 13, 16, 17, 24, 40, 64}) {
+        d_Xn1.fill(0);
+        d_Xn2.fill(0xff);
+        d_Xn3.fill(0x7f);
+        d_i1.fill(0);
+        d_i2.fill(0xff);
+        d_r1.fill(0);
+        d_r2.fill(0);
+        gr_norm(X, T, norm, inj_w, static_cast<__nv_bfloat16*>(d_Xn1.p), static_cast<float*>(d_i1.p),
+                nullptr);
+        gr_norm(X, T, norm, nullptr, static_cast<__nv_bfloat16*>(d_Xn3.p), nullptr, nullptr);
+        gr_down_ksplit(static_cast<const __nv_bfloat16*>(d_Xn1.p), T, codes, scl, d_ks.p,
+                       static_cast<__nv_bfloat16*>(d_r1.p), nullptr);
+        gr_norm(X, T, norm, nullptr, static_cast<__nv_bfloat16*>(d_Xn2.p), nullptr, nullptr,
+                /*pdl=*/true, /*split=*/true);
+        gr_down_ksplit(static_cast<const __nv_bfloat16*>(d_Xn2.p), T, codes, scl, d_ks.p,
+                       static_cast<__nv_bfloat16*>(d_r2.p), nullptr, inj_w, static_cast<float*>(d_i2.p));
+        const std::size_t xn_used = std::size_t(T) * dims::kStreamHidden * sizeof(__nv_bfloat16);
+        require(same(d_Xn1, d_Xn2, xn_used), "gr_norm split: Xn differs from gr_norm<true>");
+        require(same(d_Xn3, d_Xn2, xn_used), "gr_norm split: Xn differs from gr_norm<false>");
+        require(same(d_i1, d_i2, std::size_t(T) * dims::kStreams * sizeof(float)),
+                "gr_down_ksplit inject: inj differs from gr_norm");
+        require(same(d_r1, d_r2, r_bytes), "gr_down_ksplit inject: r differs");
+    }
+    std::cout << "  gr_norm split + gr_down_ksplit inject: Xn, inj, r bit-identical at 1..64 rows\n";
+}
+
 void test_ple_int4_dequant() {
     constexpr int T = 7;
     constexpr int kTotalElems = T * dims::kHidden;
@@ -1404,6 +1554,195 @@ void test_speculative_accept_fly_relaxed() {
 
 }  // namespace
 
+void test_fp8_batched_schedules() {
+    // The batched-step launchers (linear_fp8 batched=true: other tiles, K-split or K order) against
+    // the ordinary A16 dispatch on every target shape that has them, at 9..64 rows. Same FP32
+    // products, different accumulation order: only rounding-level differences, and no writes past T.
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    constexpr int kMaxT = 64, kMaxK = 10240;
+    struct Case {
+        const char* name;
+        int n, k;
+        LinearEpilogue kind;
+    };
+    const Case cases[] = {{"qkvz", 12288, 2048, LinearEpilogue::StoreBf16},
+                          {"qkv", 9216, 2048, LinearEpilogue::StoreBf16},
+                          {"gdn_out", 2048, 4096, LinearEpilogue::GrWrite},
+                          {"shared_gate_up", 1024, 2048, LinearEpilogue::SwiGlu},
+                          {"shared_down", 2048, 512, LinearEpilogue::SharedScale},
+                          {"gr_up", 8192, 256, LinearEpilogue::GrMix},
+                          {"dflash_kv_proj", 512, 2048, LinearEpilogue::StoreBf16},
+                          {"dflash_fc", 2048, 10240, LinearEpilogue::StoreBf16}};
+    std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * kMaxK);
+    for (auto& v : h_x) v = __float2bfloat16_rn(dist(rng));
+    std::vector<float> h_inj(kMaxT * 4), h_gate(kMaxT * 260);
+    for (auto& v : h_inj) v = dist(rng);
+    for (auto& v : h_gate) v = dist(rng);
+    const std::size_t out_bytes = std::size_t(kMaxT) * 4 * 12288 * sizeof(float);
+    std::vector<std::uint8_t> h_init(out_bytes);
+    {
+        std::vector<float> f(out_bytes / sizeof(float));
+        for (auto& v : f) v = dist(rng);
+        std::memcpy(h_init.data(), f.data(), out_bytes);
+    }
+    DeviceBuffer d_x(h_x.size() * 2), d_inj(h_inj.size() * 4), d_gate(h_gate.size() * 4);
+    DeviceBuffer d_init(out_bytes), d_a(out_bytes), d_b(out_bytes);
+    CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), d_inj.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gate.p, h_gate.data(), d_gate.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_init.p, h_init.data(), out_bytes, cudaMemcpyHostToDevice));
+    const auto* x = static_cast<const __nv_bfloat16*>(d_x.p);
+    double worst = 0.0;
+    for (const Case& c : cases) {
+        std::vector<std::uint8_t> h_codes(std::size_t(c.n) * c.k);
+        for (auto& v : h_codes) v = std::uint8_t(byte(rng) & 0xb7);  // finite E4M3, |v| <= 1.75 * 2^-1
+        std::vector<__nv_bfloat16> h_scales(c.n);
+        for (auto& v : h_scales) v = __float2bfloat16_rn(0.02f + 0.01f * std::abs(dist(rng)));
+        DeviceBuffer d_codes(h_codes.size()), d_scales(h_scales.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_codes.p, h_codes.data(), d_codes.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_scales.p, h_scales.data(), d_scales.bytes, cudaMemcpyHostToDevice));
+        const Fp8RowWeight w{static_cast<const std::uint8_t*>(d_codes.p),
+                             static_cast<const __nv_bfloat16*>(d_scales.p), c.n, c.k, false, false};
+        const auto ep = [&](void* out) {
+            switch (c.kind) {
+            case LinearEpilogue::GrWrite:
+                return linear_gr_write(static_cast<float*>(out), static_cast<const float*>(d_inj.p));
+            case LinearEpilogue::SwiGlu: return linear_swiglu(static_cast<__nv_bfloat16*>(out));
+            case LinearEpilogue::SharedScale:
+                return linear_shared_scale(static_cast<float*>(out),
+                                           static_cast<const float*>(d_gate.p), 260);
+            case LinearEpilogue::GrMix: return linear_gr_mix(static_cast<__nv_bfloat16*>(out), x);
+            default: return linear_store_bf16(static_cast<__nv_bfloat16*>(out));
+            }
+        };
+        const bool f32 = c.kind == LinearEpilogue::GrWrite || c.kind == LinearEpilogue::SharedScale;
+        const std::size_t per_token = c.kind == LinearEpilogue::GrWrite  ? std::size_t(4) * c.n
+                                      : c.kind == LinearEpilogue::SwiGlu ? std::size_t(c.n) / 2
+                                      : c.kind == LinearEpilogue::GrMix  ? std::size_t(c.n) / 4
+                                                                         : std::size_t(c.n);
+        const std::size_t ws_bytes = linear_fp8_workspace_bytes(c.n, c.k, kMaxT);
+        DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+        std::vector<std::uint8_t> h_a(out_bytes), h_b(out_bytes);
+        for (int T : {9, 12, 16, 17, 24, 25, 32, 33, 48, 64}) {
+            CUDA_CHECK(cudaMemcpy(d_a.p, d_init.p, out_bytes, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy(d_b.p, d_init.p, out_bytes, cudaMemcpyDeviceToDevice));
+            linear_fp8(x, T, w, ep(d_a.p), d_ws.p, d_ws.bytes, nullptr, Fp8LinearPath::A16, false);
+            linear_fp8(x, T, w, ep(d_b.p), d_ws.p, d_ws.bytes, nullptr, Fp8LinearPath::A16, true);
+            CUDA_CHECK(cudaMemcpy(h_a.data(), d_a.p, out_bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_b.data(), d_b.p, out_bytes, cudaMemcpyDeviceToHost));
+            const std::size_t elems = std::size_t(T) * per_token;
+            const std::size_t used  = elems * (f32 ? 4 : 2);
+            double esq = 0.0, rsq = 0.0;
+            for (std::size_t i = 0; i < elems; ++i) {
+                double a, b;
+                if (f32) {
+                    a = reinterpret_cast<const float*>(h_a.data())[i];
+                    b = reinterpret_cast<const float*>(h_b.data())[i];
+                } else {
+                    a = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(h_a.data())[i]);
+                    b = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(h_b.data())[i]);
+                }
+                esq += (a - b) * (a - b);
+                rsq += a * a;
+            }
+            const double rel = std::sqrt(esq / std::max(rsq, 1e-30));
+            worst = std::max(worst, rel);
+            if (!(rel < 4e-3)) {
+                std::cerr << "fp8 batched " << c.name << " T=" << T << " rel_rmse=" << rel << "\n";
+                std::exit(1);
+            }
+            require(std::memcmp(h_b.data() + used, h_init.data() + used, out_bytes - used) == 0,
+                    "fp8 batched launcher wrote past T");
+        }
+    }
+    std::cout << "  linear_fp8 batched launchers vs A16 at 9..64 rows (8 shapes): worst rel_rmse="
+              << worst << "\n";
+}
+
+void test_bf16_batched_mma() {
+    // linear_bf16 batched=true at 9..64 rows (tensor-core K-split over clusters) against an FP64
+    // host reference on the router / gdn.ab / idx_qk shapes: FP32 products of BF16 operands, so
+    // only accumulation-order rounding (and the BF16 store); deterministic; no writes past n x T.
+    if (!linear_bf16_batched_mma(2048, LinearEpilogue::StoreF32)) {
+        std::cout << "  linear_bf16 batched: no thread-block clusters, skipped\n";
+        return;
+    }
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    constexpr int kMaxT = 64, kK = 2048;
+    struct Case {
+        const char* name;
+        int n;
+        LinearEpilogue kind;
+    };
+    const Case cases[] = {{"router", 260, LinearEpilogue::StoreF32},
+                          {"gdn_ab", 64, LinearEpilogue::StoreF32},
+                          {"idx_qk", 640, LinearEpilogue::StoreBf16}};
+    std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * kK);
+    for (auto& v : h_x) v = __float2bfloat16_rn(dist(rng));
+    DeviceBuffer d_x(h_x.size() * 2);
+    CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+    const std::size_t out_bytes = std::size_t(kMaxT) * 640 * sizeof(float) + 4096;
+    std::vector<std::uint8_t> h_init(out_bytes);
+    for (std::size_t i = 0; i < out_bytes; ++i) h_init[i] = std::uint8_t(i * 37 + 11);
+    DeviceBuffer d_out(out_bytes), d_out2(out_bytes);
+    double worst_f32 = 0.0, worst_bf16 = 0.0;
+    for (const Case& c : cases) {
+        std::vector<__nv_bfloat16> h_w(std::size_t(c.n) * kK);
+        for (auto& v : h_w) v = __float2bfloat16_rn(0.05f * dist(rng));
+        DeviceBuffer d_w(h_w.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+        const Bf16Weight w{static_cast<const __nv_bfloat16*>(d_w.p), c.n, kK};
+        const bool f32 = c.kind == LinearEpilogue::StoreF32;
+        const auto ep  = [&](void* out) {
+            return f32 ? linear_store_f32(static_cast<float*>(out))
+                       : linear_store_bf16(static_cast<__nv_bfloat16*>(out));
+        };
+        std::vector<std::uint8_t> h_a(out_bytes), h_b(out_bytes);
+        for (int T : {9, 12, 16, 17, 24, 31, 32, 33, 48, 64}) {
+            CUDA_CHECK(cudaMemcpy(d_out.p, h_init.data(), out_bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_out2.p, h_init.data(), out_bytes, cudaMemcpyHostToDevice));
+            const auto* x = static_cast<const __nv_bfloat16*>(d_x.p);
+            linear_bf16(x, T, w, ep(d_out.p), nullptr, nullptr, 0, nullptr, true);
+            linear_bf16(x, T, w, ep(d_out2.p), nullptr, nullptr, 0, nullptr, true);
+            CUDA_CHECK(cudaMemcpy(h_a.data(), d_out.p, out_bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_b.data(), d_out2.p, out_bytes, cudaMemcpyDeviceToHost));
+            require(h_a == h_b, "bf16 batched: not deterministic");
+            const std::size_t elems = std::size_t(T) * c.n;
+            const std::size_t used  = elems * (f32 ? 4 : 2);
+            require(std::memcmp(h_a.data() + used, h_init.data() + used, out_bytes - used) == 0,
+                    "bf16 batched wrote past n x T");
+            double esq = 0.0, rsq = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < c.n; ++r) {
+                    double ref = 0.0;
+                    for (int k = 0; k < kK; ++k) {
+                        ref += double(__bfloat162float(h_w[std::size_t(r) * kK + k])) *
+                               double(__bfloat162float(h_x[std::size_t(t) * kK + k]));
+                    }
+                    const std::size_t i = std::size_t(t) * c.n + r;
+                    const double got =
+                        f32 ? reinterpret_cast<const float*>(h_a.data())[i]
+                            : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(h_a.data())[i]);
+                    esq += (got - ref) * (got - ref);
+                    rsq += ref * ref;
+                }
+            }
+            const double rel = std::sqrt(esq / std::max(rsq, 1e-30));
+            double& worst    = f32 ? worst_f32 : worst_bf16;
+            worst            = std::max(worst, rel);
+            if (!(rel < (f32 ? 1e-5 : 4e-3))) {
+                std::cerr << "bf16 batched " << c.name << " T=" << T << " rel_rmse=" << rel << "\n";
+                std::exit(1);
+            }
+        }
+    }
+    std::cout << "  linear_bf16 batched K-split vs FP64 at 9..64 rows (3 shapes): worst rel_rmse f32="
+              << worst_f32 << " bf16=" << worst_bf16 << "\n";
+}
+
 int main() {
     std::cout << "[test_ple_and_kernels]\n";
     test_ngram_hashing();
@@ -1412,6 +1751,10 @@ int main() {
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
+    test_gr_down_ksplit_equivalence();
+    test_gr_norm_split_exact();
+    test_fp8_batched_schedules();
+    test_bf16_batched_mma();
     test_gdn_deferred_fold_exactness();
     test_indexer_select_exact();
     test_indexer_fp8_keys();

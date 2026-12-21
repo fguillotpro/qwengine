@@ -83,3 +83,14 @@ target_link_libraries(test_vision PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME vision COMMAND test_vision)
+
+add_executable(test_batching test_batching.cu)
+qwengine_internal_includes(test_batching)
+target_link_libraries(test_batching PRIVATE
+  qwengine_model
+  qwengine_kernels_qsa
+  qwengine_kernels_ple
+  qwengine_kernels_gdn
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME batching COMMAND test_batching)

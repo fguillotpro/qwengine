@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -623,6 +624,123 @@ void test_nvfp4_sw_codec_parity() {
     std::cout << "  nvfp4 SW codec parity: 256/256 decode + " << n << "/" << n << " quant exact\n";
 }
 
+__global__ void grouped_fill_bytes(uint8_t* p, std::size_t n, uint32_t seed, uint8_t mask, uint8_t add) {
+    for (std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x; i < n;
+         i += std::size_t(gridDim.x) * blockDim.x) {
+        uint32_t h = uint32_t(i) * 2654435761u ^ seed;
+        h ^= h >> 15;
+        h *= 2246822519u;
+        h ^= h >> 13;
+        p[i] = uint8_t((h & mask) + add);
+    }
+}
+
+// Expert-grouped kernels (batched verify, 9..64 rows) against the decode kernels run on 8-row
+// chunks, which is what a batched step of T > 8 rows did before: idx, wts and every X element
+// must match bitwise, for independent rows and for rows that pile onto a few experts (items of
+// 8 slots, several items per expert).
+void test_moe_grouped_matches_chunked_decode() {
+    const std::size_t w13_bytes = std::size_t(kE) * (2 * kI) * (kH / 2);
+    const std::size_t w13_s     = std::size_t(kE) * (2 * kI) * (kH / 16);
+    const std::size_t w2_bytes  = std::size_t(kE) * kH * (kI / 2);
+    const std::size_t w2_s      = std::size_t(kE) * kH * (kI / 16);
+    DeviceBuffer d_w13(w13_bytes), d_w13s(w13_s), d_w2(w2_bytes), d_w2s(w2_s);
+    grouped_fill_bytes<<<1024, 256>>>(static_cast<uint8_t*>(d_w13.p), w13_bytes, 1, 0xff, 0);
+    grouped_fill_bytes<<<1024, 256>>>(static_cast<uint8_t*>(d_w2.p), w2_bytes, 2, 0xff, 0);
+    grouped_fill_bytes<<<1024, 256>>>(static_cast<uint8_t*>(d_w13s.p), w13_s, 3, 0x07, 0x30);
+    grouped_fill_bytes<<<1024, 256>>>(static_cast<uint8_t*>(d_w2s.p), w2_s, 4, 0x07, 0x30);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    std::vector<float> h_fac(3 * kE);
+    for (auto& f : h_fac) f = 0.005f + 0.01f * (u(rng) + 1.0f);
+    DeviceBuffer d_fac(h_fac.size() * sizeof(float));
+    d_fac.copy_from_host(h_fac.data(), h_fac.size() * sizeof(float));
+    const float* fac = static_cast<const float*>(d_fac.p);
+    Nvfp4Experts ex{static_cast<const uint8_t*>(d_w13.p), static_cast<const uint8_t*>(d_w13s.p),
+                    fac, fac + kE, static_cast<const uint8_t*>(d_w2.p),
+                    static_cast<const uint8_t*>(d_w2s.p), fac + 2 * kE};
+
+    constexpr int kMaxT = kMoeGroupedMaxTokens;
+    constexpr int kLd   = dims::kRouterStride;
+    DeviceBuffer d_x(std::size_t(kMaxT) * kH * 2), d_router(std::size_t(kMaxT) * kLd * 4);
+    DeviceBuffer d_ysh(std::size_t(kMaxT) * kH * 4), d_inj(std::size_t(kMaxT) * 4 * 4);
+    DeviceBuffer d_xa(std::size_t(kMaxT) * dims::kStreamHidden * 4);
+    DeviceBuffer d_xb(std::size_t(kMaxT) * dims::kStreamHidden * 4);
+    DeviceBuffer d_dec(moe_decode_workspace_bytes()), d_grp(moe_grouped_workspace_bytes());
+    const MoeDecodeWorkspace dws  = make_moe_decode_workspace(d_dec.p);
+    const MoeGroupedWorkspace gws = make_moe_grouped_workspace(d_grp.p);
+
+    int checked = 0;
+    for (const int skew : {0, 1}) {
+        for (const int T : {9, 13, 16, 24, 32, 40, 57, 64}) {
+            std::vector<__nv_bfloat16> hx(std::size_t(T) * kH);
+            for (auto& v : hx) v = __float2bfloat16(u(rng));
+            std::vector<float> hr(std::size_t(T) * kLd, 0.0f), base(kE);
+            for (auto& b : base) b = 3.0f * u(rng);
+            for (int t = 0; t < T; ++t)
+                for (int e = 0; e < kE; ++e)
+                    hr[std::size_t(t) * kLd + e] = skew ? base[e] + 0.05f * u(rng) : u(rng);
+            std::vector<float> hy(std::size_t(T) * kH), hi(std::size_t(T) * 4),
+                hX(std::size_t(T) * dims::kStreamHidden);
+            for (auto& v : hy) v = 0.1f * u(rng);
+            for (auto& v : hi) v = 1.0f + u(rng);
+            for (auto& v : hX) v = u(rng);
+            d_x.copy_from_host(hx.data(), hx.size() * 2);
+            d_router.copy_from_host(hr.data(), hr.size() * 4);
+            d_ysh.copy_from_host(hy.data(), hy.size() * 4);
+            d_inj.copy_from_host(hi.data(), hi.size() * 4);
+            d_xa.copy_from_host(hX.data(), hX.size() * 4);
+            d_xb.copy_from_host(hX.data(), hX.size() * 4);
+            const auto* x    = static_cast<const __nv_bfloat16*>(d_x.p);
+            const auto* rl   = static_cast<const float*>(d_router.p);
+            const auto* ysh  = static_cast<const float*>(d_ysh.p);
+            const auto* inj  = static_cast<const float*>(d_inj.p);
+            std::vector<int32_t> idx_a(std::size_t(T) * kTopK);
+            std::vector<float> wts_a(std::size_t(T) * kTopK);
+            for (int r0 = 0; r0 < T; r0 += 8) {
+                const int M = std::min(8, T - r0);
+                moe_route_decode(rl + std::size_t(r0) * kLd, kLd, M, dws.idx, dws.wts, nullptr);
+                moe_up_decode(x + std::size_t(r0) * kH, M, dws.idx, ex, dws.act, true, nullptr);
+                moe_down_combine_decode(dws.act, M, dws.idx, dws.wts, ex, ysh + std::size_t(r0) * kH,
+                                        inj + std::size_t(r0) * 4,
+                                        static_cast<float*>(d_xa.p) + std::size_t(r0) * dims::kStreamHidden,
+                                        true, nullptr);
+                CUDA_CHECK(cudaMemcpy(idx_a.data() + r0 * kTopK, dws.idx, M * kTopK * 4, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(wts_a.data() + r0 * kTopK, dws.wts, M * kTopK * 4, cudaMemcpyDeviceToHost));
+            }
+            moe_route_grouped(rl, kLd, T, gws, nullptr);
+            moe_up_grouped(x, T, ex, gws, nullptr);
+            moe_down_combine_grouped(T, ex, gws, ysh, inj, static_cast<float*>(d_xb.p), true, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> idx_b(idx_a.size());
+            std::vector<float> wts_b(wts_a.size()), xa(hX.size()), xb(hX.size());
+            CUDA_CHECK(cudaMemcpy(idx_b.data(), gws.idx, idx_b.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(wts_b.data(), gws.wts, wts_b.size() * 4, cudaMemcpyDeviceToHost));
+            d_xa.copy_to_host(xa.data(), xa.size() * 4);
+            d_xb.copy_to_host(xb.data(), xb.size() * 4);
+            require(idx_a == idx_b, "grouped router idx differs from decode router");
+            require(std::memcmp(wts_a.data(), wts_b.data(), wts_a.size() * 4) == 0,
+                    "grouped router wts differ from decode router");
+            std::size_t diff = 0;
+            bool changed     = false;
+            for (std::size_t i = 0; i < xa.size(); ++i) {
+                if (std::memcmp(&xa[i], &xb[i], 4) != 0) ++diff;
+                if (xa[i] != hX[i]) changed = true;
+            }
+            if (diff != 0) {
+                std::cerr << "T=" << T << " skew=" << skew << ": " << diff << " X elements differ\n";
+            }
+            require(diff == 0, "grouped MoE X differs from chunked decode MoE");
+            require(changed && std::isfinite(xb[0]), "grouped MoE wrote nothing");
+            int max_items = 0;
+            CUDA_CHECK(cudaMemcpy(&max_items, gws.n_items, 4, cudaMemcpyDeviceToHost));
+            require(max_items >= 1 && max_items <= std::min(T * kTopK, kE + T), "grouped item count");
+            ++checked;
+        }
+    }
+    std::cout << "  moe grouped == chunked decode: " << checked << " (T, routing) cases bitwise\n";
+}
+
 }  // namespace
 
 int main() {
@@ -630,6 +748,7 @@ int main() {
     test_nvfp4_sw_codec_parity();
     test_nvfp4_moe_decode_and_prefill();
     test_quantizers();
+    test_moe_grouped_matches_chunked_decode();
     std::cout << "PASS\n";
     return 0;
 }
