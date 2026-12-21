@@ -18,6 +18,8 @@
 //   * RMSNorm multipliers are the pack's FP32 effective multipliers (1 + w already applied).
 //   * RoPE: NeoX rotation of dims [0, 64) of each head, pairs (i, i + 32), angle
 //     float(float(pos) * inv_freq[i]) with inv_freq the HF float32 table (theta 1e7, dim 64).
+#include "kernels/common/batch.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -189,5 +191,70 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream, int32_t first_pos = -1);
+
+// ---------------------------------------------------------------------------------------------
+// Batched (multi-sequence) decode/verify; see kernels/common/batch.h. B sequences x W rows
+// (1 <= W <= kMaxBatchWidth), row r = b*W + j at position seqs[b].position + j with RoPE position
+// + seqs[b].rope_delta. qkv, idx, q, q_idx, selected, counts and out use the row layout of the
+// single-sequence calls with T = B*W. Each slot keeps its own KV cache (2.1's layout and codecs,
+// one `format` per call) and indexer state; `views` is one QSA layer's table (a row of
+// model::BatchStateViews::qsa(cache)), indexed by BatchSeq::slot. Every active sequence gets
+// exactly the single-sequence result for T = W on its own state (positions p0 .. p0+W-1,
+// rope_delta_dev -> its delta), so the sequences may have any mix of lengths. Padding entries
+// (valid == 0) touch no state; their attention output rows are zero.
+// ---------------------------------------------------------------------------------------------
+struct alignas(16) QsaSlotView {
+    void* k = nullptr;                    // QsaKvCache planes of the slot's layer cache
+    void* v = nullptr;
+    void* k_scale = nullptr;
+    void* v_scale = nullptr;
+    __nv_bfloat16* ring = nullptr;        // [16][128]
+    __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128]
+    int32_t capacity_tokens = 0;
+    int32_t reserved[3] = {};             // explicit tail: no indeterminate padding bytes
+};
+static_assert(sizeof(QsaSlotView) == 64);
+
+// qsa_qk_norm_rope_kv_append per sequence.
+void qsa_qk_norm_rope_kv_append_batched(QsaKvFormat format, const QsaSlotView* views,
+                                        const BatchSeq* seqs, int32_t B, int32_t W,
+                                        const __nv_bfloat16* qkv, const float* q_norm,
+                                        const float* k_norm, __nv_bfloat16* q_out,
+                                        cudaStream_t stream);
+
+// indexer_prepare per sequence (one CTA each, the single-CTA form 2.1 uses for T <= 16).
+void indexer_prepare_batched(const __nv_bfloat16* idx, const QsaSlotView* views,
+                             const BatchSeq* seqs, int32_t B, int32_t W, const float* q_norm,
+                             const float* k_norm, __nv_bfloat16* q_idx, cudaStream_t stream,
+                             IdxKeys keys = IdxKeys::BF16);
+
+// Per-row positions of a batch: row_positions[b*W + j] = seqs[b].position + j, or -1 for the rows
+// of padding entries (device int32 [B*W]). indexer_score_topk_batched reuses 2.1's select kernel,
+// which reads row positions with read-only loads ahead of pdl_wait(), so like the descriptor they
+// must be in place before the step's kernel chain starts: fill them on the host together with
+// `seqs`, or call this (an ordinary launch, after `seqs` is written) before the chain.
+void batch_row_positions(const BatchSeq* seqs, int32_t B, int32_t W, int32_t* row_positions,
+                         cudaStream_t stream);
+
+// indexer_score_topk per sequence. `max_blocks` is a host bound >= every slot's nb (decode graphs:
+// the largest capacity / 4). Scores workspace: [B*W][max_blocks rounded up to 4] FP32.
+// `row_positions` must match `seqs` (see batch_row_positions); padding rows select nothing.
+size_t indexer_score_batched_workspace_bytes(int32_t B, int32_t W, int32_t max_blocks);
+void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const QsaSlotView* views,
+                                const BatchSeq* seqs, const int32_t* row_positions, int32_t B,
+                                int32_t W, int32_t max_blocks, void* workspace,
+                                size_t workspace_bytes, int32_t* selected, int32_t* counts,
+                                cudaStream_t stream, IdxKeys keys = IdxKeys::BF16);
+
+// qsa_attention per sequence with 2.1's split-K geometry for T = W (qsa_attention_splits(W)
+// splits, every sequence's key range split exactly as in its single-sequence call) and 2.1's
+// merge kernel over all B*W rows. Bit-exact to 2.1 whenever qsa_attention_splits(W) > 1, i.e. on
+// any GPU with at least 2*W SMs.
+size_t qsa_attention_batched_workspace_bytes(int32_t B, int32_t W);
+void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const BatchSeq* seqs,
+                           int32_t B, int32_t W, const __nv_bfloat16* q,
+                           const __nv_bfloat16* qkv, const int32_t* selected,
+                           const int32_t* counts, void* workspace, size_t workspace_bytes,
+                           __nv_bfloat16* out, cudaStream_t stream);
 
 }  // namespace qwengine::kernels
