@@ -720,6 +720,262 @@ void test_indexer_select_exact() {
     std::cout << "  indexer_select_exact: 8/8 nb regimes (128..70000 w/ dense ties) bit-exact\n";
 }
 
+void test_indexer_fp8_keys() {
+    // FP8 (E4M3) block keys through every score path (decode <= 4 and <= 8 rows, the 16- and
+    // 32-token prefill CTAs) against a CPU oracle. Each query head has one nonzero dim (spread over
+    // the permuted k order) of weight +-2^j, so scores are exact sums of E4M3 values with ReLU and
+    // the top-512 must match exactly, ties -> lower block id.
+    constexpr int kBlocks = 6000, kIdxDim = 128, kTop = 512;
+    constexpr int kDims[4] = {5, 38, 71, 126};
+    std::mt19937 rng(77);
+    std::uniform_int_distribution<int> code_dist(0, 0x5f);  // finite, |v| <= 2^4 * 1.875
+    std::vector<std::uint8_t> h_keys(std::size_t(kBlocks) * kIdxDim);
+    std::vector<float> keyf(h_keys.size());
+    for (std::size_t i = 0; i < h_keys.size(); ++i) {
+        __nv_fp8_e4m3 v;
+        v.__x     = static_cast<__nv_fp8_storage_t>(code_dist(rng) | ((rng() & 1u) ? 0x80 : 0));
+        h_keys[i] = v.__x;
+        keyf[i]   = static_cast<float>(v);
+    }
+    DeviceBuffer d_keys(h_keys.size());
+    CUDA_CHECK(cudaMemcpy(d_keys.p, h_keys.data(), d_keys.bytes, cudaMemcpyHostToDevice));
+    const float kWeights[4] = {1.0f, 2.0f, -1.0f, 0.5f};
+    for (const int T : {1, 6, 12, 40}) {
+        std::vector<__nv_bfloat16> h_q(std::size_t(T) * 4 * kIdxDim, __float2bfloat16_rn(0.0f));
+        std::vector<int32_t> h_pos(T);
+        std::vector<float> w(std::size_t(T) * 4);
+        for (int t = 0; t < T; ++t) {
+            h_pos[t] = (kBlocks - 3 * (T - 1 - t)) * 4 - 1;
+            for (int h = 0; h < 4; ++h) {
+                w[std::size_t(t) * 4 + h] = kWeights[(t + h) % 4];
+                h_q[(std::size_t(t) * 4 + h) * kIdxDim + kDims[h]] =
+                    __float2bfloat16_rn(w[std::size_t(t) * 4 + h]);
+            }
+        }
+        DeviceBuffer d_q(h_q.size() * 2), d_pos(h_pos.size() * 4);
+        DeviceBuffer d_sel(std::size_t(T) * kTop * 4), d_cnt(std::size_t(T) * 4);
+        DeviceBuffer d_ws(indexer_score_workspace_bytes(T, kBlocks));
+        CUDA_CHECK(cudaMemcpy(d_q.p, h_q.data(), d_q.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+        indexer_score_topk(static_cast<const __nv_bfloat16*>(d_q.p),
+                           static_cast<const __nv_bfloat16*>(d_keys.p),
+                           static_cast<const int32_t*>(d_pos.p), T, kBlocks, d_ws.p, d_ws.bytes,
+                           static_cast<int32_t*>(d_sel.p), static_cast<int32_t*>(d_cnt.p), nullptr,
+                           IdxKeys::FP8);
+        std::vector<int32_t> h_sel(std::size_t(T) * kTop), h_cnt(T);
+        CUDA_CHECK(cudaMemcpy(h_sel.data(), d_sel.p, d_sel.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_cnt.data(), d_cnt.p, d_cnt.bytes, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const int nb = (h_pos[t] + 1) / 4;
+            require(h_cnt[t] == kTop, "indexer fp8 keys: count");
+            std::vector<float> score(nb);
+            for (int b = 0; b < nb; ++b) {
+                float sc = 0.0f;
+                for (int h = 0; h < 4; ++h) {
+                    sc += std::max(0.0f, w[std::size_t(t) * 4 + h] *
+                                             keyf[std::size_t(b) * kIdxDim + kDims[h]]);
+                }
+                score[b] = sc;
+            }
+            std::vector<int> ids(nb);
+            std::iota(ids.begin(), ids.end(), 0);
+            std::nth_element(ids.begin(), ids.begin() + kTop, ids.end(), [&](int a, int b) {
+                return score[a] != score[b] ? score[a] > score[b] : a < b;
+            });
+            ids.resize(kTop);
+            std::sort(ids.begin(), ids.end());
+            for (int i = 0; i < kTop; ++i) {
+                if (h_sel[std::size_t(t) * kTop + i] != ids[i]) {
+                    std::cerr << "indexer fp8 keys mismatch T=" << T << " t=" << t << " i=" << i
+                              << " got=" << h_sel[std::size_t(t) * kTop + i] << " want=" << ids[i]
+                              << "\n";
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    std::cout << "  indexer_fp8_keys: decode (T=1, 6) and prefill (T=12, 40) score paths exact\n";
+}
+
+// Host E2M1 helpers for the FP4 block-key tests (round to nearest even, saturating).
+float e2m1_value(unsigned code) {
+    static const float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    return (code & 8u) ? -kMag[code & 7u] : kMag[code & 7u];
+}
+unsigned e2m1_code(float x) {
+    const float a = std::fabs(x);
+    const unsigned mag = unsigned(a > 0.25f) + unsigned(a >= 0.75f) + unsigned(a > 1.25f) +
+                         unsigned(a >= 1.75f) + unsigned(a > 2.5f) + unsigned(a >= 3.5f) +
+                         unsigned(a > 5.0f);
+    return (std::signbit(x) ? 8u : 0u) | mag;
+}
+
+void test_indexer_fp4_keys() {
+    // NVFP4 block keys (groups of 16 blocks: 16 x 64 code bytes, then 16 x 8 E4M3 scales) through
+    // every score path against a CPU oracle, as test_indexer_fp8_keys: one nonzero query dim per
+    // head of weight +-2^j, so every score is an exact sum and the top-512 must match exactly.
+    constexpr int kBlocks = 6000, kIdxDim = 128, kTop = 512;  // 375 whole groups
+    constexpr int kDims[4] = {5, 38, 71, 126};
+    static_assert(kBlocks % kIdxFp4GroupBlocks == 0);
+    std::mt19937 rng(78);
+    std::uniform_int_distribution<int> code_dist(0, 15), scale_dist(0x28, 0x48);  // 2^-2 .. 2^2
+    std::vector<std::uint8_t> h_keys(std::size_t(kBlocks / kIdxFp4GroupBlocks) * kIdxFp4GroupBytes);
+    std::vector<float> keyf(std::size_t(kBlocks) * kIdxDim);
+    for (int b = 0; b < kBlocks; ++b) {
+        std::uint8_t* grp = h_keys.data() + std::size_t(b / kIdxFp4GroupBlocks) * kIdxFp4GroupBytes;
+        const int j = b % kIdxFp4GroupBlocks;
+        float scale[8];
+        for (int g = 0; g < 8; ++g) {
+            __nv_fp8_e4m3 v;
+            v.__x = static_cast<__nv_fp8_storage_t>(scale_dist(rng));
+            grp[kIdxFp4GroupBlocks * kIdxFp4CodeBytes + j * kIdxFp4ScaleBytes + g] = v.__x;
+            scale[g] = static_cast<float>(v);
+        }
+        for (int d = 0; d < kIdxDim; d += 2) {
+            const unsigned lo = unsigned(code_dist(rng)), hi = unsigned(code_dist(rng));
+            grp[j * kIdxFp4CodeBytes + d / 2] = static_cast<std::uint8_t>(lo | (hi << 4));
+            keyf[std::size_t(b) * kIdxDim + d]     = e2m1_value(lo) * scale[d / 16];
+            keyf[std::size_t(b) * kIdxDim + d + 1] = e2m1_value(hi) * scale[(d + 1) / 16];
+        }
+    }
+    DeviceBuffer d_keys(h_keys.size());
+    CUDA_CHECK(cudaMemcpy(d_keys.p, h_keys.data(), d_keys.bytes, cudaMemcpyHostToDevice));
+    const float kWeights[4] = {1.0f, 2.0f, -1.0f, 0.5f};
+    for (const int T : {1, 6, 12, 40}) {
+        std::vector<__nv_bfloat16> h_q(std::size_t(T) * 4 * kIdxDim, __float2bfloat16_rn(0.0f));
+        std::vector<int32_t> h_pos(T);
+        std::vector<float> w(std::size_t(T) * 4);
+        for (int t = 0; t < T; ++t) {
+            h_pos[t] = (kBlocks - 3 * (T - 1 - t)) * 4 - 1;
+            for (int h = 0; h < 4; ++h) {
+                w[std::size_t(t) * 4 + h] = kWeights[(t + h) % 4];
+                h_q[(std::size_t(t) * 4 + h) * kIdxDim + kDims[h]] =
+                    __float2bfloat16_rn(w[std::size_t(t) * 4 + h]);
+            }
+        }
+        DeviceBuffer d_q(h_q.size() * 2), d_pos(h_pos.size() * 4);
+        DeviceBuffer d_sel(std::size_t(T) * kTop * 4), d_cnt(std::size_t(T) * 4);
+        DeviceBuffer d_ws(indexer_score_workspace_bytes(T, kBlocks));
+        CUDA_CHECK(cudaMemcpy(d_q.p, h_q.data(), d_q.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+        indexer_score_topk(static_cast<const __nv_bfloat16*>(d_q.p),
+                           static_cast<const __nv_bfloat16*>(d_keys.p),
+                           static_cast<const int32_t*>(d_pos.p), T, kBlocks, d_ws.p, d_ws.bytes,
+                           static_cast<int32_t*>(d_sel.p), static_cast<int32_t*>(d_cnt.p), nullptr,
+                           IdxKeys::FP4);
+        std::vector<int32_t> h_sel(std::size_t(T) * kTop), h_cnt(T);
+        CUDA_CHECK(cudaMemcpy(h_sel.data(), d_sel.p, d_sel.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_cnt.data(), d_cnt.p, d_cnt.bytes, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const int nb = (h_pos[t] + 1) / 4;
+            require(h_cnt[t] == kTop, "indexer fp4 keys: count");
+            std::vector<float> score(nb);
+            for (int b = 0; b < nb; ++b) {
+                float sc = 0.0f;
+                for (int h = 0; h < 4; ++h) {
+                    sc += std::max(0.0f, w[std::size_t(t) * 4 + h] *
+                                             keyf[std::size_t(b) * kIdxDim + kDims[h]]);
+                }
+                score[b] = sc;
+            }
+            std::vector<int> ids(nb);
+            std::iota(ids.begin(), ids.end(), 0);
+            std::nth_element(ids.begin(), ids.begin() + kTop, ids.end(), [&](int a, int b) {
+                return score[a] != score[b] ? score[a] > score[b] : a < b;
+            });
+            ids.resize(kTop);
+            std::sort(ids.begin(), ids.end());
+            for (int i = 0; i < kTop; ++i) {
+                if (h_sel[std::size_t(t) * kTop + i] != ids[i]) {
+                    std::cerr << "indexer fp4 keys mismatch T=" << T << " t=" << t << " i=" << i
+                              << " got=" << h_sel[std::size_t(t) * kTop + i] << " want=" << ids[i]
+                              << "\n";
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    // Prepare: the FP4 keys are the BF16 keys of the same input quantized as documented in qsa.h
+    // (scale = E4M3(amax / 6), code = E2M1(x / scale), round to nearest; the sign of a zero code
+    // is not compared). Unaligned single-CTA (T = 13) and multi-CTA (T = 300) calls.
+    constexpr int kIdxLd = 640, kPrefix = 300;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> h_idx(std::size_t(kPrefix + 64) * kIdxLd);
+    for (auto& v : h_idx) v = __float2bfloat16_rn(nd(rng) * (rng() % 8 == 0 ? 0.01f : 1.0f));
+    std::vector<float> h_norm(kIdxDim);
+    for (auto& v : h_norm) v = 0.5f + float(rng() % 100) / 100.0f;
+    DeviceBuffer d_idx(h_idx.size() * 2), d_qn(kIdxDim * 4), d_kn(kIdxDim * 4);
+    CUDA_CHECK(cudaMemcpy(d_idx.p, h_idx.data(), d_idx.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_qn.p, h_norm.data(), d_qn.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kn.p, h_norm.data(), d_kn.bytes, cudaMemcpyHostToDevice));
+    constexpr int kCap = 512;  // tokens: 128 blocks, 8 groups
+    DeviceBuffer d_st_bf(indexer_state_bytes(kCap, IdxKeys::BF16));
+    DeviceBuffer d_st_fp4(indexer_state_bytes(kCap, IdxKeys::FP4));
+    DeviceBuffer d_qi(std::size_t(kPrefix + 64) * 4 * kIdxDim * 2), d_p(std::size_t(kPrefix + 64) * 4);
+    require(indexer_state_bytes(kCap, IdxKeys::FP4) ==
+                std::size_t(16 * kIdxDim * 2) + std::size_t(kCap / 64) * kIdxFp4GroupBytes,
+            "indexer fp4 keys: state bytes");
+    for (DeviceBuffer* st : {&d_st_bf, &d_st_fp4}) {
+        const IdxKeys keys = st == &d_st_bf ? IdxKeys::BF16 : IdxKeys::FP4;
+        CUDA_CHECK(cudaMemset(st->p, 0, st->bytes));
+        auto* ring = static_cast<__nv_bfloat16*>(st->p);
+        auto* bk   = ring + 16 * kIdxDim;
+        int pos = 0;
+        for (const int T : {13, kPrefix, 7}) {
+            std::vector<int32_t> h_p(T);
+            std::iota(h_p.begin(), h_p.end(), pos);
+            CUDA_CHECK(cudaMemcpy(d_p.p, h_p.data(), std::size_t(T) * 4, cudaMemcpyHostToDevice));
+            indexer_prepare(static_cast<const __nv_bfloat16*>(d_idx.p) + std::size_t(pos) * kIdxLd,
+                            static_cast<const int32_t*>(d_p.p), T, static_cast<const float*>(d_qn.p),
+                            static_cast<const float*>(d_kn.p), ring, bk,
+                            static_cast<__nv_bfloat16*>(d_qi.p), nullptr, nullptr, 0, nullptr, keys);
+            pos += T;
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    const int blocks = (13 + kPrefix + 7) / 4;
+    std::vector<__nv_bfloat16> kbf(std::size_t(blocks) * kIdxDim);
+    std::vector<std::uint8_t> k4(indexer_state_bytes(kCap, IdxKeys::FP4) - 16 * kIdxDim * 2);
+    CUDA_CHECK(cudaMemcpy(kbf.data(), static_cast<const char*>(d_st_bf.p) + 16 * kIdxDim * 2,
+                          kbf.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(k4.data(), static_cast<const char*>(d_st_fp4.p) + 16 * kIdxDim * 2,
+                          k4.size(), cudaMemcpyDeviceToHost));
+    int nonzero_codes = 0;
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* grp = k4.data() + std::size_t(b / kIdxFp4GroupBlocks) * kIdxFp4GroupBytes;
+        const int j = b % kIdxFp4GroupBlocks;
+        for (int g = 0; g < 8; ++g) {
+            float amax = 0.0f;
+            for (int d = 16 * g; d < 16 * g + 16; ++d)
+                amax = std::max(amax, std::fabs(__bfloat162float(kbf[std::size_t(b) * kIdxDim + d])));
+            const __nv_fp8_e4m3 sc(amax / 6.0f);
+            const std::uint8_t got_sc = grp[kIdxFp4GroupBlocks * kIdxFp4CodeBytes + j * kIdxFp4ScaleBytes + g];
+            if (got_sc != sc.__x) {
+                std::cerr << "indexer fp4 prepare scale mismatch block " << b << " group " << g << " got "
+                          << int(got_sc) << " want " << int(sc.__x) << "\n";
+                std::exit(1);
+            }
+            const float sf = static_cast<float>(sc);
+            for (int d = 16 * g; d < 16 * g + 16; ++d) {
+                const float x  = __bfloat162float(kbf[std::size_t(b) * kIdxDim + d]);
+                const unsigned want = sf > 0.0f ? e2m1_code(x / sf) : 0u;
+                const unsigned got  = (grp[j * kIdxFp4CodeBytes + d / 2] >> (4 * (d & 1))) & 15u;
+                nonzero_codes += (got & 7u) != 0;
+                if (e2m1_value(got) != e2m1_value(want)) {
+                    std::cerr << "indexer fp4 prepare code mismatch block " << b << " dim " << d << " got "
+                              << got << " want " << want << "\n";
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    require(nonzero_codes > blocks * kIdxDim / 2, "indexer fp4 prepare: codes mostly zero");
+    std::cout << "  indexer_fp4_keys: decode (T=1, 6) and prefill (T=12, 40) score paths exact; "
+                 "prepare quantization exact over "
+              << blocks << " blocks\n";
+}
+
 void test_int8_a8w8_and_gr() {
     std::mt19937 rng(777);
     std::normal_distribution<float> dist(0.0f, 0.5f);
@@ -1158,6 +1414,8 @@ int main() {
     test_gr_norm_down_equivalence();
     test_gdn_deferred_fold_exactness();
     test_indexer_select_exact();
+    test_indexer_fp8_keys();
+    test_indexer_fp4_keys();
     test_int8_a8w8_and_gr();
     test_int8_h64_all_paths();
     test_ple_async_prefetch_wait();

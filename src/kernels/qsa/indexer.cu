@@ -1,21 +1,25 @@
-// QSA indexer: query/block-key preparation with a raw-key ring, block scoring (bf16 MMA) and
-// exact top-512 block selection (radix select, ties -> lower block id).
+// QSA indexer: query/block-key preparation with a raw-key ring, block scoring (bf16 MMA; f16 for
+// the opt-in FP8 / NVFP4 block keys) and exact top-512 block selection (radix select, ties -> lower
+// id).
 #include "kernels/qsa/qsa.h"
 
 #include "core/device.h"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/score_id_order.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/qsa/qsa_common.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace qwengine::kernels {
 namespace {
@@ -73,7 +77,8 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
                                             const float2* __restrict__ k_norm,
                                             const __nv_bfloat16* __restrict__ ring,
                                             __nv_bfloat16* __restrict__ block_keys,
-                                            __nv_bfloat16* __restrict__ q_idx, int lane) {
+                                            __nv_bfloat16* __restrict__ q_idx, int lane,
+                                            IdxKeys keys) {
     const int query_rows = tokens * qsa::kIdxHeads;
     if (row < query_rows) {
         const int token = row / qsa::kIdxHeads;
@@ -119,6 +124,43 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
     const int blk_mrope_idx = (blk_pos >= p0) ? (blk_pos - p0) : tokens;
     idx_norm_rope_row(x, k_norm, blk_pos, blk_mrope_idx, mrope_pos, mrope_ld, rope_delta, lane,
                       out);
+    if (keys == IdxKeys::FP4) {
+        // NVFP4: lanes 8s..8s+7 hold dims [16s, 16s + 16) in out[0] (s = 0..3) and
+        // [64 + 16s, 64 + 16s + 16) in out[1]. Scale = E4M3(amax / 6) (RN), code = E2M1(x / scale)
+        // (RN, saturating); an all-zero group (or one whose scale underflows) stores zero codes.
+        auto* grp = reinterpret_cast<unsigned char*>(block_keys) +
+                    static_cast<std::int64_t>(block / kIdxFp4GroupBlocks) * kIdxFp4GroupBytes;
+        const int j = block % kIdxFp4GroupBlocks;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const float2 v = __bfloat1622float2(out[s]);
+            float amax     = fmaxf(fabsf(v.x), fabsf(v.y));
+            amax           = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 1));
+            amax           = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 2));
+            amax           = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 4));
+            const __nv_fp8_storage_t sc =
+                __nv_cvt_float_to_fp8(__fdiv_rn(amax, 6.0f), __NV_SATFINITE, __NV_E4M3);
+            const float sf = __half2float(__half(__nv_cvt_fp8_to_halfraw(sc, __NV_E4M3)));
+            const float x0 = sf > 0.0f ? __fdiv_rn(v.x, sf) : 0.0f;
+            const float x1 = sf > 0.0f ? __fdiv_rn(v.y, sf) : 0.0f;
+            grp[j * kIdxFp4CodeBytes + 32 * s + lane] = quant_e2m1_pair(x0, x1);
+            if ((lane & 7) == 0) {
+                grp[kIdxFp4GroupBlocks * kIdxFp4CodeBytes + j * kIdxFp4ScaleBytes +
+                    4 * s + lane / 8] = sc;
+            }
+        }
+        return;
+    }
+    if (keys == IdxKeys::FP8) {
+        auto* dst = reinterpret_cast<std::uint16_t*>(block_keys) +
+                    static_cast<std::int64_t>(block) * (qsa::kIdxDim / 2);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            dst[lane + 32 * s] =
+                __nv_cvt_float2_to_fp8x2(__bfloat1622float2(out[s]), __NV_SATFINITE, __NV_E4M3);
+        }
+        return;
+    }
     auto* dst = reinterpret_cast<__nv_bfloat162*>(block_keys +
                                                   static_cast<std::int64_t>(block) * qsa::kIdxDim);
     dst[lane]      = out[0];
@@ -151,7 +193,7 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     std::int32_t tokens, const std::int32_t* __restrict__ mrope_pos, std::int32_t mrope_ld,
     const std::int32_t* __restrict__ rope_delta_dev, const float2* __restrict__ q_norm,
     const float2* __restrict__ k_norm, __nv_bfloat16* __restrict__ ring,
-    __nv_bfloat16* __restrict__ block_keys, __nv_bfloat16* __restrict__ q_idx) {
+    __nv_bfloat16* __restrict__ block_keys, __nv_bfloat16* __restrict__ q_idx, IdxKeys keys) {
     pdl_trigger();
     pdl_wait();
     idx                           = pdl_coherent(idx);
@@ -163,7 +205,7 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     if constexpr (SingleCta) {
         for (int row = warp; row < rows; row += kPrepareWarps) {
             prepare_row(row, idx, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm, k_norm, ring,
-                        block_keys, q_idx, lane);
+                        block_keys, q_idx, lane, keys);
         }
         __syncthreads();
         ring_update(idx, p0, tokens, ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32);
@@ -171,7 +213,7 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
         const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
         if (row < rows) {
             prepare_row(row, idx, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm, k_norm, ring,
-                        block_keys, q_idx, lane);
+                        block_keys, q_idx, lane, keys);
         }
     }
 }
@@ -200,6 +242,125 @@ constexpr int kQueryChunk       = 256;
 // Scores workspace row stride: padded to 4 floats so the select kernel can load float4.
 constexpr int score_ld(int max_blocks) { return (max_blocks + 3) & ~3; }
 
+// FP8 block keys (opt-in): block b is 128 E4M3 bytes, the bf16 key rounded to nearest
+// (saturating). Keys are RMS-normalized, so no scale is stored; scores are only ranked. They use
+// the f16 m16n8k16 MMA (E4M3 -> f16 and bf16 q -> f16 are exact over the keys' and queries' range)
+// with the k order permuted so that each lane reads 32 contiguous key bytes: lane (g, c) supplies
+// dims 32c + 4ks + {0, 1} (b0 / a0, a1) and 32c + 4ks + {2, 3} (b1 / a2, a3) at k-step ks.
+constexpr int kFp8KeyStride  = qsa::kIdxDim + 16;  // bytes; 144-byte rows: conflict-free 16B loads
+constexpr int kTileBytesBf16 = kScoreTileBlocks * kScoreStride * 2;
+constexpr int kTileBytesFp8  = kScoreTileBlocks * kFp8KeyStride;
+// FP4 block keys (opt-in): the shared tile holds the 64 blocks' codes [64][64 bytes] (unpadded:
+// lane (g, c) reads 16 bytes at row g, offset 16c, so 8 lanes cover 32 banks) and then their E4M3
+// scales [64][8]. Same f16 MMA and permuted k order as FP8: lane (g, c) dequantizes dims
+// [32c, 32c + 32) of its key (codes bytes 16c .. 16c + 15, scales 2c and 2c + 1) exactly to f16.
+constexpr int kTileBytesFp4  = kScoreTileBlocks * (kIdxFp4CodeBytes + kIdxFp4ScaleBytes);
+constexpr int score_tile_bytes(IdxKeys keys) {
+    return keys == IdxKeys::FP8 ? kTileBytesFp8 : keys == IdxKeys::FP4 ? kTileBytesFp4 : kTileBytesBf16;
+}
+static_assert(kScoreTileBlocks % kIdxFp4GroupBlocks == 0, "a score tile is whole FP4 groups");
+
+// The tile's 4 groups are contiguous in global memory (tile_begin is a multiple of 64): group k's
+// 64 code chunks land at codes rows 16k.., its 8 scale chunks at scale rows 16k... A chunk is
+// loaded when its first block is valid (the rest of its 64-token group is mapped with it).
+template <int Threads>
+__device__ __forceinline__ void score_load_tile_fp4(unsigned char* tile,
+                                                    const unsigned char* __restrict__ keys,
+                                                    int tile_begin, int valid_blocks, int thread) {
+    constexpr int kGroupChunks = kIdxFp4GroupBytes / 16;                                  // 72
+    constexpr int kCodeChunks  = kIdxFp4GroupBlocks * kIdxFp4CodeBytes / 16;               // 64
+    constexpr int kChunks      = kScoreTileBlocks / kIdxFp4GroupBlocks * kGroupChunks;    // 288
+    const unsigned char* base =
+        keys + static_cast<std::int64_t>(tile_begin / kIdxFp4GroupBlocks) * kIdxFp4GroupBytes;
+#pragma unroll
+    for (int i = 0; i < (kChunks + Threads - 1) / Threads; ++i) {
+        const int chunk = thread + i * Threads;
+        if (kChunks % Threads == 0 || chunk < kChunks) {
+            const int grp = chunk / kGroupChunks;
+            const int r   = chunk % kGroupChunks;
+            const bool code = r < kCodeChunks;
+            const int first = grp * kIdxFp4GroupBlocks +
+                              (code ? r * 16 / kIdxFp4CodeBytes : (r - kCodeChunks) * 16 / kIdxFp4ScaleBytes);
+            const int dst = code ? grp * kIdxFp4GroupBlocks * kIdxFp4CodeBytes + r * 16
+                                 : kScoreTileBlocks * kIdxFp4CodeBytes +
+                                       grp * kIdxFp4GroupBlocks * kIdxFp4ScaleBytes + (r - kCodeChunks) * 16;
+            const bool ok = tile_begin + first < valid_blocks;
+            cp_async_zfill<16, Cache::cg>(tile + dst, ok ? base + chunk * 16 : keys, ok ? 16 : 0);
+        }
+    }
+}
+
+// B fragments of the FP4 path for tile row `key`: E2M1 -> f16 times the E4M3 scale (exact in f16).
+__device__ __forceinline__ void score_load_b_fp4(const unsigned char* tile, int key, int c,
+                                                 unsigned (&b)[8][2]) {
+    const uint4 w = *reinterpret_cast<const uint4*>(tile + key * kIdxFp4CodeBytes + 16 * c);
+    const std::uint16_t sc = *reinterpret_cast<const std::uint16_t*>(
+        tile + kScoreTileBlocks * kIdxFp4CodeBytes + key * kIdxFp4ScaleBytes + 2 * c);
+    const __half2 s2  = half2_from_e4m3x2(sc);
+    const __half2 slo = __low2half2(s2);
+    const __half2 shi = __high2half2(s2);
+    const unsigned words[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const unsigned word = words[ks / 2] >> (16 * (ks & 1));
+        const __half2 h0 = __hmul2(half2_from_e2m1x2(static_cast<std::uint8_t>(word & 0xffu)), ks < 4 ? slo : shi);
+        const __half2 h1 = __hmul2(half2_from_e2m1x2(static_cast<std::uint8_t>((word >> 8) & 0xffu)), ks < 4 ? slo : shi);
+        b[ks][0] = *reinterpret_cast<const unsigned*>(&h0);
+        b[ks][1] = *reinterpret_cast<const unsigned*>(&h1);
+    }
+}
+
+template <int Threads>
+__device__ __forceinline__ void score_load_tile_fp8(unsigned char* tile,
+                                                    const unsigned char* __restrict__ keys,
+                                                    int tile_begin, int valid_blocks, int thread) {
+    constexpr int kChunks = kScoreTileBlocks * qsa::kIdxDim / 16;  // 512 16-byte chunks
+#pragma unroll
+    for (int i = 0; i < kChunks / Threads; ++i) {
+        const int chunk = thread + i * Threads;
+        const int row   = chunk / (qsa::kIdxDim / 16);
+        const int col   = (chunk % (qsa::kIdxDim / 16)) * 16;
+        const int block = tile_begin + row;
+        const bool ok   = block < valid_blocks;
+        const unsigned char* src =
+            keys + static_cast<std::int64_t>(ok ? block : 0) * qsa::kIdxDim + col;
+        cp_async_zfill<16, Cache::cg>(tile + row * kFp8KeyStride + col, src, ok ? 16 : 0);
+    }
+}
+
+__device__ __forceinline__ unsigned f16x2_from_bf16x2(unsigned v) {
+    const float2 f  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v));
+    const __half2 h = __float22half2_rn(f);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+
+// A fragments of the FP8 path for q rows g (q0) and g + 8 (q1), f16, permuted k order.
+__device__ __forceinline__ void score_load_a_fp8(const __nv_bfloat16* q0, const __nv_bfloat16* q1,
+                                                 bool ok0, bool ok1, int c, unsigned (&a)[8][4]) {
+    const auto* p0 = reinterpret_cast<const unsigned*>(q0) + 16 * c;
+    const auto* p1 = reinterpret_cast<const unsigned*>(q1) + 16 * c;
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        a[ks][0] = ok0 ? f16x2_from_bf16x2(p0[2 * ks]) : 0u;
+        a[ks][1] = ok1 ? f16x2_from_bf16x2(p1[2 * ks]) : 0u;
+        a[ks][2] = ok0 ? f16x2_from_bf16x2(p0[2 * ks + 1]) : 0u;
+        a[ks][3] = ok1 ? f16x2_from_bf16x2(p1[2 * ks + 1]) : 0u;
+    }
+}
+
+// B fragments of the FP8 path for one key (lane g's key row in the shared tile).
+__device__ __forceinline__ void score_load_b_fp8(const unsigned char* key_row, int c,
+                                                 unsigned (&b)[8][2]) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(key_row + 32 * c);
+    const uint4 hi = *reinterpret_cast<const uint4*>(key_row + 32 * c + 16);
+    const unsigned w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        b[ks][0] = f16x2_from_e4m3x2(static_cast<std::uint16_t>(w[ks] & 0xffffu));
+        b[ks][1] = f16x2_from_e4m3x2(static_cast<std::uint16_t>(w[ks] >> 16));
+    }
+}
+
 template <int ScoreWarps>
 __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
                                                 const __nv_bfloat16* __restrict__ block_keys,
@@ -218,13 +379,13 @@ __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
     }
 }
 
-template <int ScoreWarps>
+template <int ScoreWarps, IdxKeys Keys>
 __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
     const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
     std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
     constexpr int kScoreTokens = ScoreWarps * 4;
-    __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
+    __shared__ alignas(16) unsigned char tile_bytes[2][score_tile_bytes(Keys)];
     pdl_trigger();
     pdl_wait();
     q_idx                = pdl_coherent(q_idx);
@@ -254,44 +415,78 @@ __global__ __launch_bounds__(ScoreWarps * 32) void indexer_score_kernel(
         const int row1   = row0 + 8;
         const bool ok0   = row0 < tokens * qsa::kIdxHeads;
         const bool ok1   = row1 < tokens * qsa::kIdxHeads;
-        const auto* q0   = reinterpret_cast<const unsigned*>(q_idx + static_cast<std::int64_t>(row0) * qsa::kIdxDim);
-        const auto* q1   = reinterpret_cast<const unsigned*>(q_idx + static_cast<std::int64_t>(row1) * qsa::kIdxDim);
+        if constexpr (Keys != IdxKeys::BF16) {
+            score_load_a_fp8(q_idx + static_cast<std::int64_t>(row0) * qsa::kIdxDim,
+                             q_idx + static_cast<std::int64_t>(row1) * qsa::kIdxDim, ok0, ok1, c, a);
+        } else {
+            const auto* q0 = reinterpret_cast<const unsigned*>(q_idx + static_cast<std::int64_t>(row0) * qsa::kIdxDim);
+            const auto* q1 = reinterpret_cast<const unsigned*>(q_idx + static_cast<std::int64_t>(row1) * qsa::kIdxDim);
 #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const int col = ks * 8 + c;  // in bf16 pairs
-            a[ks][0] = ok0 ? q0[col] : 0u;
-            a[ks][1] = ok1 ? q1[col] : 0u;
-            a[ks][2] = ok0 ? q0[col + 4] : 0u;
-            a[ks][3] = ok1 ? q1[col + 4] : 0u;
+            for (int ks = 0; ks < 8; ++ks) {
+                const int col = ks * 8 + c;  // in bf16 pairs
+                a[ks][0] = ok0 ? q0[col] : 0u;
+                a[ks][1] = ok1 ? q1[col] : 0u;
+                a[ks][2] = ok0 ? q0[col + 4] : 0u;
+                a[ks][3] = ok1 ? q1[col + 4] : 0u;
+            }
         }
     }
 
-    score_load_tile<ScoreWarps>(tiles[0], block_keys, tile_first * kScoreTileBlocks, nb_max, thread);
+    const auto load_tile = [&](int stage, int tile) {
+        if constexpr (Keys == IdxKeys::FP8) {
+            score_load_tile_fp8<ScoreWarps * 32>(tile_bytes[stage],
+                                                 reinterpret_cast<const unsigned char*>(block_keys),
+                                                 tile * kScoreTileBlocks, nb_max, thread);
+        } else if constexpr (Keys == IdxKeys::FP4) {
+            score_load_tile_fp4<ScoreWarps * 32>(tile_bytes[stage],
+                                                 reinterpret_cast<const unsigned char*>(block_keys),
+                                                 tile * kScoreTileBlocks, nb_max, thread);
+        } else {
+            score_load_tile<ScoreWarps>(reinterpret_cast<__nv_bfloat16*>(tile_bytes[stage]),
+                                        block_keys, tile * kScoreTileBlocks, nb_max, thread);
+        }
+    };
+    load_tile(0, tile_first);
     cp_commit();
     for (int tile = tile_first; tile < tile_last; ++tile) {
         const int stage = (tile - tile_first) & 1;
-        if (tile + 1 < tile_last) {
-            score_load_tile<ScoreWarps>(tiles[stage ^ 1], block_keys, (tile + 1) * kScoreTileBlocks, nb_max,
-                            thread);
-        }
+        if (tile + 1 < tile_last) load_tile(stage ^ 1, tile + 1);
         cp_commit();
         cp_wait<1>();
         __syncthreads();
         if (warp_active) {
-            const __nv_bfloat16* t = tiles[stage];
 #pragma unroll
             for (int np = 0; np < kScoreTileBlocks / 16; ++np) {  // pairs of n-tiles
                 float acc[2][4] = {};
+                if constexpr (Keys != IdxKeys::BF16) {
 #pragma unroll
-                for (int ks = 0; ks < 8; ++ks) {
-                    const int key = np * 16 + (lane & 7) + ((lane >> 4) << 3);
-                    const int col = ks * 16 + ((lane >> 3) & 1) * 8;
-                    unsigned b0, b1, b2, b3;
-                    ldmatrix_x4(b0, b1, b2, b3, smem_addr(t + key * kScoreStride + col));
-                    mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a[ks][0], a[ks][1],
-                             a[ks][2], a[ks][3], b0, b1);
-                    mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a[ks][0], a[ks][1],
-                             a[ks][2], a[ks][3], b2, b3);
+                    for (int h = 0; h < 2; ++h) {
+                        unsigned bk[8][2];
+                        const int key = np * 16 + h * 8 + g;
+                        if constexpr (Keys == IdxKeys::FP4) {
+                            score_load_b_fp4(tile_bytes[stage], key, c, bk);
+                        } else {
+                            score_load_b_fp8(tile_bytes[stage] + key * kFp8KeyStride, c, bk);
+                        }
+#pragma unroll
+                        for (int ks = 0; ks < 8; ++ks) {
+                            mma_f16(acc[h][0], acc[h][1], acc[h][2], acc[h][3], a[ks][0], a[ks][1],
+                                    a[ks][2], a[ks][3], bk[ks][0], bk[ks][1]);
+                        }
+                    }
+                } else {
+                    const __nv_bfloat16* t = reinterpret_cast<const __nv_bfloat16*>(tile_bytes[stage]);
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks) {
+                        const int key = np * 16 + (lane & 7) + ((lane >> 4) << 3);
+                        const int col = ks * 16 + ((lane >> 3) & 1) * 8;
+                        unsigned b0, b1, b2, b3;
+                        ldmatrix_x4(b0, b1, b2, b3, smem_addr(t + key * kScoreStride + col));
+                        mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a[ks][0], a[ks][1],
+                                 a[ks][2], a[ks][3], b0, b1);
+                        mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a[ks][0], a[ks][1],
+                                 a[ks][2], a[ks][3], b2, b3);
+                    }
                 }
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -354,12 +549,12 @@ __device__ __forceinline__ void score_load_tile_8w(__nv_bfloat16* tile,
     }
 }
 
-template <int kM16Tiles>
+template <int kM16Tiles, IdxKeys Keys>
 __global__ __launch_bounds__(kDecodeScoreWarps * 32) void indexer_score_decode_kernel(
     const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
     const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
     std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
-    __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
+    __shared__ alignas(16) unsigned char tile_bytes[2][score_tile_bytes(Keys)];
     pdl_trigger();
     pdl_wait();
     q_idx            = pdl_coherent(q_idx);
@@ -384,45 +579,78 @@ __global__ __launch_bounds__(kDecodeScoreWarps * 32) void indexer_score_decode_k
         const int row1 = row0 + 8;
         const bool ok0 = row0 < tokens * qsa::kIdxHeads;
         const bool ok1 = row1 < tokens * qsa::kIdxHeads;
-        const auto* q0 = reinterpret_cast<const unsigned*>(
-            q_idx + static_cast<std::int64_t>(ok0 ? row0 : 0) * qsa::kIdxDim);
-        const auto* q1 = reinterpret_cast<const unsigned*>(
-            q_idx + static_cast<std::int64_t>(ok1 ? row1 : 0) * qsa::kIdxDim);
+        const __nv_bfloat16* q0 = q_idx + static_cast<std::int64_t>(ok0 ? row0 : 0) * qsa::kIdxDim;
+        const __nv_bfloat16* q1 = q_idx + static_cast<std::int64_t>(ok1 ? row1 : 0) * qsa::kIdxDim;
+        if constexpr (Keys != IdxKeys::BF16) {
+            score_load_a_fp8(q0, q1, ok0, ok1, c, a[m]);
+        } else {
+            const auto* q0w = reinterpret_cast<const unsigned*>(q0);
+            const auto* q1w = reinterpret_cast<const unsigned*>(q1);
 #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const int col = ks * 8 + c;
-            a[m][ks][0]   = ok0 ? q0[col] : 0u;
-            a[m][ks][1]   = ok1 ? q1[col] : 0u;
-            a[m][ks][2]   = ok0 ? q0[col + 4] : 0u;
-            a[m][ks][3]   = ok1 ? q1[col + 4] : 0u;
+            for (int ks = 0; ks < 8; ++ks) {
+                const int col = ks * 8 + c;
+                a[m][ks][0]   = ok0 ? q0w[col] : 0u;
+                a[m][ks][1]   = ok1 ? q1w[col] : 0u;
+                a[m][ks][2]   = ok0 ? q0w[col + 4] : 0u;
+                a[m][ks][3]   = ok1 ? q1w[col + 4] : 0u;
+            }
         }
     }
 
-    score_load_tile_8w(tiles[0], block_keys, tile_first * kScoreTileBlocks, nb_max, thread);
+    const auto load_tile = [&](int stage, int tile) {
+        if constexpr (Keys == IdxKeys::FP8) {
+            score_load_tile_fp8<kDecodeScoreWarps * 32>(
+                tile_bytes[stage], reinterpret_cast<const unsigned char*>(block_keys),
+                tile * kScoreTileBlocks, nb_max, thread);
+        } else if constexpr (Keys == IdxKeys::FP4) {
+            score_load_tile_fp4<kDecodeScoreWarps * 32>(
+                tile_bytes[stage], reinterpret_cast<const unsigned char*>(block_keys),
+                tile * kScoreTileBlocks, nb_max, thread);
+        } else {
+            score_load_tile_8w(reinterpret_cast<__nv_bfloat16*>(tile_bytes[stage]), block_keys,
+                               tile * kScoreTileBlocks, nb_max, thread);
+        }
+    };
+    load_tile(0, tile_first);
     cp_commit();
-    const int key_row = warp * 8 + (lane & 7);
-    const int b_col0  = (lane >> 3) * 8;
     for (int tile = tile_first; tile < tile_last; ++tile) {
         const int stage = (tile - tile_first) & 1;
-        if (tile + 1 < tile_last) {
-            score_load_tile_8w(tiles[stage ^ 1], block_keys, (tile + 1) * kScoreTileBlocks, nb_max,
-                               thread);
-        }
+        if (tile + 1 < tile_last) load_tile(stage ^ 1, tile + 1);
         cp_commit();
         cp_wait<1>();
         __syncthreads();
-        const __nv_bfloat16* t = tiles[stage];
         float acc[kM16Tiles][4] = {};
+        if constexpr (Keys != IdxKeys::BF16) {
+            unsigned bk[8][2];
+            if constexpr (Keys == IdxKeys::FP4) {
+                score_load_b_fp4(tile_bytes[stage], warp * 8 + g, c, bk);
+            } else {
+                score_load_b_fp8(tile_bytes[stage] + (warp * 8 + g) * kFp8KeyStride, c, bk);
+            }
 #pragma unroll
-        for (int ks = 0; ks < 8; ks += 2) {
-            unsigned b0, b1, b2, b3;
-            ldmatrix_x4(b0, b1, b2, b3, smem_addr(t + key_row * kScoreStride + ks * 16 + b_col0));
+            for (int ks = 0; ks < 8; ++ks) {
 #pragma unroll
-            for (int m = 0; m < kM16Tiles; ++m) {
-                mma_bf16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks][0], a[m][ks][1],
-                         a[m][ks][2], a[m][ks][3], b0, b1);
-                mma_bf16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks + 1][0],
-                         a[m][ks + 1][1], a[m][ks + 1][2], a[m][ks + 1][3], b2, b3);
+                for (int m = 0; m < kM16Tiles; ++m) {
+                    mma_f16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks][0], a[m][ks][1],
+                            a[m][ks][2], a[m][ks][3], bk[ks][0], bk[ks][1]);
+                }
+            }
+        } else {
+            const __nv_bfloat16* t = reinterpret_cast<const __nv_bfloat16*>(tile_bytes[stage]);
+            const int key_row = warp * 8 + (lane & 7);
+            const int b_col0  = (lane >> 3) * 8;
+#pragma unroll
+            for (int ks = 0; ks < 8; ks += 2) {
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3,
+                            smem_addr(t + key_row * kScoreStride + ks * 16 + b_col0));
+#pragma unroll
+                for (int m = 0; m < kM16Tiles; ++m) {
+                    mma_bf16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks][0], a[m][ks][1],
+                             a[m][ks][2], a[m][ks][3], b0, b1);
+                    mma_bf16(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a[m][ks + 1][0],
+                             a[m][ks + 1][1], a[m][ks + 1][2], a[m][ks + 1][3], b2, b3);
+                }
             }
         }
         const int block = tile * kScoreTileBlocks + warp * 8 + 2 * c;
@@ -990,28 +1218,34 @@ __global__ __launch_bounds__(kSelectThreads, 2) void indexer_select_kernel(
 
 }  // namespace
 
-size_t indexer_state_bytes(int32_t capacity_tokens) {
-    const std::size_t blocks = static_cast<std::size_t>(capacity_tokens) / qsa::kBlock;
-    return (qsa::kRing + blocks) * qsa::kIdxDim * sizeof(__nv_bfloat16);
+const char* idx_keys_name(IdxKeys keys) {
+    return keys == IdxKeys::FP8 ? "fp8" : keys == IdxKeys::FP4 ? "fp4" : "bf16";
+}
+
+size_t indexer_state_bytes(int32_t capacity_tokens, IdxKeys keys) {
+    std::size_t blocks = static_cast<std::size_t>(capacity_tokens) / qsa::kBlock;
+    if (keys == IdxKeys::FP4) blocks = (blocks + kIdxFp4GroupBlocks - 1) / kIdxFp4GroupBlocks * kIdxFp4GroupBlocks;
+    return qsa::kRing * qsa::kIdxDim * sizeof(__nv_bfloat16) + blocks * indexer_key_bytes(keys);
 }
 
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
-                     const int32_t* mrope_pos, int32_t mrope_ld, const int32_t* rope_delta_dev) {
+                     const int32_t* mrope_pos, int32_t mrope_ld, const int32_t* rope_delta_dev,
+                     IdxKeys keys) {
     if (tokens <= 0) return;
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     if (tokens <= kSingleCtaMaxTokens) {
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0, stream,
                               idx, positions, tokens, mrope_pos, mrope_ld, rope_delta_dev, qn, kn,
-                              ring, block_keys, q_idx));
+                              ring, block_keys, q_idx, keys));
     } else {
         const int max_rows = tokens * qsa::kIdxHeads + tokens / qsa::kBlock + 1;
         const int grid     = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(grid), dim3(kPrepareWarps * 32), 0,
                               stream, idx, positions, tokens, mrope_pos, mrope_ld, rope_delta_dev,
-                              qn, kn, ring, block_keys, q_idx));
+                              qn, kn, ring, block_keys, q_idx, keys));
         CUDA_CHECK(pdl_launch(indexer_ring_update_kernel, dim3(1), dim3(256), 0, stream, idx,
                               positions, tokens, ring));
     }
@@ -1026,7 +1260,7 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks) {
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream) {
+                        int32_t* counts, cudaStream_t stream, IdxKeys keys) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > qsa::kTopBlocks;
@@ -1055,14 +1289,18 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                 const int tiles_per_cta = std::max(2, (total_tiles + 339) / 340);
                 const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta));
                 if (chunk <= 4) {
-                    CUDA_CHECK(pdl_launch(indexer_score_decode_kernel<1>, grid,
-                                          dim3(kDecodeScoreWarps * 32), 0, stream, q_ptr,
+                    CUDA_CHECK(pdl_launch(keys == IdxKeys::FP8   ? indexer_score_decode_kernel<1, IdxKeys::FP8>
+                                          : keys == IdxKeys::FP4 ? indexer_score_decode_kernel<1, IdxKeys::FP4>
+                                                                 : indexer_score_decode_kernel<1, IdxKeys::BF16>,
+                                          grid, dim3(kDecodeScoreWarps * 32), 0, stream, q_ptr,
                                           static_cast<const __nv_bfloat16*>(block_keys),
                                           positions + begin, chunk, max_blocks, tiles_per_cta, scores,
                                           ld));
                 } else {
-                    CUDA_CHECK(pdl_launch(indexer_score_decode_kernel<2>, grid,
-                                          dim3(kDecodeScoreWarps * 32), 0, stream, q_ptr,
+                    CUDA_CHECK(pdl_launch(keys == IdxKeys::FP8   ? indexer_score_decode_kernel<2, IdxKeys::FP8>
+                                          : keys == IdxKeys::FP4 ? indexer_score_decode_kernel<2, IdxKeys::FP4>
+                                                                 : indexer_score_decode_kernel<2, IdxKeys::BF16>,
+                                          grid, dim3(kDecodeScoreWarps * 32), 0, stream, q_ptr,
                                           static_cast<const __nv_bfloat16*>(block_keys),
                                           positions + begin, chunk, max_blocks, tiles_per_cta, scores,
                                           ld));
@@ -1072,8 +1310,10 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                 const dim3 grid(
                     static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                     static_cast<unsigned>((chunk + kScoreTokensSmall - 1) / kScoreTokensSmall));
-                CUDA_CHECK(pdl_launch(indexer_score_kernel<kScoreWarpsSmall>, grid,
-                                      dim3(kScoreWarpsSmall * 32), 0, stream, q_ptr,
+                CUDA_CHECK(pdl_launch(keys == IdxKeys::FP8   ? indexer_score_kernel<kScoreWarpsSmall, IdxKeys::FP8>
+                                      : keys == IdxKeys::FP4 ? indexer_score_kernel<kScoreWarpsSmall, IdxKeys::FP4>
+                                                             : indexer_score_kernel<kScoreWarpsSmall, IdxKeys::BF16>,
+                                      grid, dim3(kScoreWarpsSmall * 32), 0, stream, q_ptr,
                                       static_cast<const __nv_bfloat16*>(block_keys),
                                       positions + begin, chunk, max_blocks, tiles_per_cta, scores,
                                       ld));
@@ -1082,8 +1322,10 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                 const dim3 grid(
                     static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                     static_cast<unsigned>((chunk + kScoreTokensLarge - 1) / kScoreTokensLarge));
-                CUDA_CHECK(pdl_launch(indexer_score_kernel<kScoreWarpsLarge>, grid,
-                                      dim3(kScoreWarpsLarge * 32), 0, stream, q_ptr,
+                CUDA_CHECK(pdl_launch(keys == IdxKeys::FP8   ? indexer_score_kernel<kScoreWarpsLarge, IdxKeys::FP8>
+                                      : keys == IdxKeys::FP4 ? indexer_score_kernel<kScoreWarpsLarge, IdxKeys::FP4>
+                                                             : indexer_score_kernel<kScoreWarpsLarge, IdxKeys::BF16>,
+                                      grid, dim3(kScoreWarpsLarge * 32), 0, stream, q_ptr,
                                       static_cast<const __nv_bfloat16*>(block_keys),
                                       positions + begin, chunk, max_blocks, tiles_per_cta, scores,
                                       ld));

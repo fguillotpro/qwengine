@@ -383,6 +383,18 @@ private:
     RuntimeStats local_;
 };
 
+kernels::IdxKeys to_idx_keys(IdxKeyStorage keys) {
+    switch (keys) {
+    case IdxKeyStorage::FP8:
+        return kernels::IdxKeys::FP8;
+    case IdxKeyStorage::FP4:
+        return kernels::IdxKeys::FP4;
+    case IdxKeyStorage::BF16:
+        return kernels::IdxKeys::BF16;
+    }
+    return kernels::IdxKeys::BF16;
+}
+
 kernels::QsaKvFormat to_qsa_kv(KvCacheStorage kv) {
     switch (kv) {
     case KvCacheStorage::K8V8:
@@ -441,6 +453,7 @@ EngineOptions resolve_initial_options(EngineOptions options) {
         ro.loop_depth            = options.loop_depth;
         ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
         ro.kv                    = to_qsa_kv(options.kv_cache);
+        ro.idx_keys              = to_idx_keys(options.idx_keys);
         ro.dense_bf16            = options.dense_bf16;
         ro.mtp                   = mtp;
         options.max_context = static_cast<std::uint32_t>(
@@ -532,6 +545,7 @@ void Engine::Impl::start_runtime() {
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     ro.kv            = to_qsa_kv(options.kv_cache);
+    ro.idx_keys      = to_idx_keys(options.idx_keys);
     ro.dense_bf16    = options.dense_bf16;
     ro.mtp           = mtp;
     ro.enable_vision = options.enable_vision;
@@ -604,7 +618,11 @@ void Engine::Impl::start_runtime() {
         dcfg.dir         = disk_dir;
         dcfg.max_bytes   = options.kv_cache_max_bytes;
         dcfg.fingerprint = compute_kv_cache_fingerprint(options, dflash ? dflash_dir : std::filesystem::path{}, *rt_);
-        dcfg.kv_format   = static_cast<std::uint8_t>(options.kv_cache);
+        // Bit 7: FP8, bit 6: FP4 indexer block keys (different snapshot layouts).
+        dcfg.kv_format   = static_cast<std::uint8_t>(
+            static_cast<unsigned>(options.kv_cache) |
+            (options.idx_keys == IdxKeyStorage::FP8 ? 0x80u : 0u) |
+            (options.idx_keys == IdxKeyStorage::FP4 ? 0x40u : 0u));
         dcfg.dense_bf16  = options.dense_bf16 ? 1u : 0u;
         dcfg.mtp         = mtp ? 1u : 0u;
         dcfg.dflash      = dflash ? 1u : 0u;

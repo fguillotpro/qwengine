@@ -30,6 +30,7 @@ struct StateOptions {
   bool has_dflash = false;
   bool has_dmtp = false;  // DMTP draft K/V: 4 sliding rings + 1 full-context cache
   bool dmtp_fp8 = false;  // full-context DMTP cache as E4M3 + per-(token, head) scales
+  kernels::IdxKeys idx_keys = kernels::IdxKeys::BF16;  // QSA indexer block keys (indexer_state_bytes)
   int32_t loop_passes = 1;       // recurrent core passes (1 = no looping)
   int32_t loop_core_start = 12;  // inclusive
   int32_t loop_core_end = 28;    // exclusive
@@ -38,7 +39,8 @@ struct StateOptions {
 struct QsaLayerState {
   kernels::QsaKvCache kv;
   __nv_bfloat16* ring = nullptr;        // [16][128]
-  __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128]
+  __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128] (kernels::IdxKeys layout)
+  kernels::IdxKeys idx_keys = kernels::IdxKeys::BF16;
 };
 
 // A position-major plane of the state: tokens < n occupy its first

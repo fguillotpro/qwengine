@@ -103,7 +103,27 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
 //   ring        bf16 [16][128]          raw key of position p at slot p % 16
 //   block_keys  bf16 [max_blocks][128]  block b = RoPE(k_norm(bf16(mean_fp32(raw[4b..4b+3]))), 4b)
 // Zero-initialize nothing: every slot is written before it is read.
-size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for capacity/4 blocks
+// Narrower block keys (opt-in; every indexer call on the state must agree), behind the same
+// `__nv_bfloat16*` pointer:
+//   FP8: E4M3 bytes [max_blocks][128], the bf16 key rounded to nearest (saturating; no scale,
+//        since scores are only ranked). 32 instead of 64 bytes per token.
+//   FP4: NVFP4 in groups of 16 blocks (64 tokens, one KV page): 16 x 64 bytes of E2M1 codes (byte
+//        j of a block = dims 2j | 2j+1 << 4), then 16 x 8 E4M3 scales (scale s covers dims
+//        [16s, 16s + 16)); scale = E4M3(amax / 6), code = E2M1(x / scale), both round to
+//        nearest. 1152 bytes per group: 18 bytes per token. Capacities are whole 64-token pages, so
+//        every group is complete and the plane stays position-major at page granularity.
+enum class IdxKeys : int32_t { BF16 = 0, FP8 = 1, FP4 = 2 };
+inline constexpr int kIdxFp4GroupBlocks = 16;
+inline constexpr int kIdxFp4CodeBytes   = 64;  // per block
+inline constexpr int kIdxFp4ScaleBytes  = 8;   // per block
+inline constexpr int kIdxFp4GroupBytes  = kIdxFp4GroupBlocks * (kIdxFp4CodeBytes + kIdxFp4ScaleBytes);
+// Bytes per block (FP4: the average; the plane is laid out in 1152-byte groups of 16 blocks).
+constexpr size_t indexer_key_bytes(IdxKeys keys) {
+    return keys == IdxKeys::FP8 ? 128 : keys == IdxKeys::FP4 ? 72 : 256;
+}
+const char* idx_keys_name(IdxKeys keys);  // "bf16" | "fp8" | "fp4"
+// Ring + block keys for capacity/4 blocks.
+size_t indexer_state_bytes(int32_t capacity_tokens, IdxKeys keys = IdxKeys::BF16);
 
 // idx: bf16 [T][640] = 4 query heads x 128 | raw key x 128. q_norm/k_norm: FP32 [128].
 // Outputs q_idx bf16 [T][4][128] = bf16(rope(bf16(rmsnorm(q_h) * q_norm), positions[t])).
@@ -125,14 +145,15 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
                      const int32_t* mrope_pos = nullptr, int32_t mrope_ld = 0,
-                     const int32_t* rope_delta_dev = nullptr);
+                     const int32_t* rope_delta_dev = nullptr, IdxKeys keys = IdxKeys::BF16);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
 // ---------------------------------------------------------------------------------------------
 // For query t at position p: nb = (p + 1) / 4 complete blocks; score_b = sum_h relu(q_h . k_b)
-// / sqrt(128) (FP32, from bf16 inputs); select the top min(512, nb) blocks (exact ties -> lower
-// block id), written sorted ascending to selected[t][0 .. counts[t]) (int32 [T][512]).
+// / sqrt(128) (FP32, from bf16 inputs; FP8 / FP4 keys: f16 q and the dequantized key, both exact);
+// select the top min(512, nb) blocks (exact ties -> lower block id), written sorted ascending to
+// selected[t][0 .. counts[t]) (int32 [T][512]).
 // When nb <= 512 every block is selected (dense; scores are not computed): selected = 0..nb-1,
 // counts = nb. The attention kernel recognizes the dense case from positions alone.
 // `max_blocks` is a host bound >= nb of every query in the call (decode graphs: capacity / 4;
@@ -145,7 +166,7 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks);
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream);
+                        int32_t* counts, cudaStream_t stream, IdxKeys keys = IdxKeys::BF16);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.

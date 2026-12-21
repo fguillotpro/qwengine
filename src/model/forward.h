@@ -112,6 +112,15 @@ public:
         std::function<void(int32_t layer, int32_t kind, const __nv_bfloat16* x, int32_t K, int32_t T)> hook) {
         proj_in_hook_ = std::move(hook);
     }
+    // Optional prefill probe (single-sequence QSA path): called after stream sync once the
+    // indexer has run, with q_idx BF16 [T][4][128], the layer's block keys and selected [T][512] /
+    // counts [T] valid on device.
+    void set_qsa_index_hook(
+        std::function<void(int32_t layer, const __nv_bfloat16* q_idx, const void* block_keys,
+                           const int32_t* selected, const int32_t* counts, int32_t T)>
+            hook) {
+        qsa_index_hook_ = std::move(hook);
+    }
 
     void embed(const StepIo& io, cudaStream_t s);
     void layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0,
@@ -206,6 +215,9 @@ private:
     cudaEvent_t aux_join_ = nullptr;
     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
     std::function<void(int32_t, int32_t, const __nv_bfloat16*, int32_t, int32_t)> proj_in_hook_;
+    std::function<void(int32_t, const __nv_bfloat16*, const void*, const int32_t*, const int32_t*,
+                       int32_t)>
+        qsa_index_hook_;
 };
 
 }  // namespace qwengine::model

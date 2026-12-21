@@ -58,6 +58,7 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
         StateOptions sopt;
         sopt.max_context = ctx;
         sopt.kv_format   = options.kv;
+        sopt.idx_keys    = options.idx_keys;
         sopt.has_mtp     = has_mtp;
         sopt.has_dflash  = has_dflash;
         sopt.loop_passes = loop_passes;
@@ -136,6 +137,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         StateOptions est_sopt;
         est_sopt.max_context = options_.max_context;
         est_sopt.kv_format   = options_.kv;
+        est_sopt.idx_keys    = options_.idx_keys;
         est_sopt.has_mtp     = options_.mtp;
         est_sopt.has_dflash  = has_dflash;
         est_sopt.loop_passes = has_loop ? (options_.loop_depth > 1 ? options_.loop_depth : 2) : 1;
@@ -243,6 +245,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         StateOptions sopt;
         sopt.max_context     = options_.max_context;
         sopt.kv_format       = options_.kv;
+        sopt.idx_keys        = options_.idx_keys;
         sopt.has_mtp         = options_.mtp;
         sopt.has_dflash      = has_dflash;
         sopt.has_dmtp        = has_dmtp;
@@ -1042,6 +1045,9 @@ std::string ModelRuntime::summary() const {
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
           : options_.kv == kernels::QsaKvFormat::K4V4 ? "k4v4"
                                                       : "bf16")
+      << (options_.idx_keys != kernels::IdxKeys::BF16
+              ? std::string(", idx keys ") + kernels::idx_keys_name(options_.idx_keys)
+              : std::string())
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
