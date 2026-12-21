@@ -98,8 +98,9 @@ public:
     void release_host_mappings();
 
     // Starts a non-blocking idle-only background pre-warmer for cold OS page cache when system
-    // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1).
-    void start_background_prewarm();
+    // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1). With
+    // allow_partial, short of that headroom it prewarms the shards that leave 8 GiB available.
+    void start_background_prewarm(bool allow_partial = false);
     // Pauses/resumes background prewarm while active inference is running so prewarm never
     // competes with decode/prefill for DRAM, L3 cache, or page-cache locks.
     void pause_prewarm() noexcept { prewarm_pause_.fetch_add(1, std::memory_order_relaxed); }

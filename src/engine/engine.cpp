@@ -537,6 +537,7 @@ void Engine::Impl::start_runtime() {
     ro.enable_vision = options.enable_vision;
     ro.read_threads  = options.read_threads;
     ro.slots         = static_cast<std::int32_t>(std::max<std::uint32_t>(1, options.sequence_slots));
+    ro.ple_prewarm_partial = true;  // the engine pauses the prewarm while requests run
 
     rt_     = std::make_unique<model::ModelRuntime>(ro);
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,

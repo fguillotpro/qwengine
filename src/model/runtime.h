@@ -50,6 +50,9 @@ struct RuntimeOptions {
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
     int32_t slots                    = 1;  // VRAM-resident sequence slots (1 = default)
+    // Prewarm part of the PLE table when RAM is short of the whole table plus 8 GiB (the engine,
+    // which pauses the prewarm while requests run). Tools keep the all-or-nothing prewarm.
+    bool ple_prewarm_partial         = false;
 };
 
 struct VisionImageInput {

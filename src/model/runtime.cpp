@@ -343,7 +343,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_[0] = MappedHostBuffer(ple_bytes);
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
-            ple_store_->start_background_prewarm();
+            ple_store_->start_background_prewarm(options_.ple_prewarm_partial);
         }
         const std::size_t in_bytes =
             sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 128);

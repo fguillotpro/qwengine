@@ -354,7 +354,7 @@ void PleStore::release_host_mappings() {
     std::fill(shard_base_.begin(), shard_base_.end(), nullptr);
 }
 
-void PleStore::start_background_prewarm() {
+void PleStore::start_background_prewarm(bool allow_partial) {
     if (mappings_.empty() || prewarm_thread_.joinable()) return;
     int force = -1;
     if (const char* env = std::getenv("QWENGINE_PLE_PREWARM")) {
@@ -363,43 +363,98 @@ void PleStore::start_background_prewarm() {
     }
     if (force == 0) return;
 
-    const std::uint64_t need_bytes = table_bytes() + (8ULL << 30);
-    const std::uint64_t avail      = query_mem_available_bytes();
+    // With allow_partial (the engine) and without 8 GiB left over for the whole table, prewarm the
+    // part that leaves 8 GiB: the rows are hashed uniformly over the shards, so a resident
+    // fraction serves about that fraction of the lookups from RAM. Under 1 GiB of budget it is
+    // skipped.
+    constexpr std::uint64_t kKeepBytes = 8ULL << 30;
+    const std::uint64_t need_bytes     = table_bytes() + kKeepBytes;
+    const std::uint64_t avail          = query_mem_available_bytes();
+    std::uint64_t budget               = ~std::uint64_t{0};
     if (force != 1 && avail < need_bytes) {
-        spdlog::info("PLE page-cache prewarm skipped (MemAvailable {:.1f} GiB < {:.1f} GiB)",
-                     double(avail) / double(1ULL << 30), double(need_bytes) / double(1ULL << 30));
-        return;
+        budget = allow_partial && avail > kKeepBytes ? avail - kKeepBytes : 0;
+        if (budget < (1ULL << 30)) {
+            spdlog::info("PLE page-cache prewarm skipped (MemAvailable {:.1f} GiB < {:.1f} GiB)",
+                         double(avail) / double(1ULL << 30),
+                         double(need_bytes) / double(1ULL << 30));
+            return;
+        }
+        spdlog::info("PLE page-cache prewarm of {:.1f} of {:.1f} GiB (MemAvailable {:.1f} GiB, "
+                     "8 GiB kept)",
+                     double(budget) / double(1ULL << 30),
+                     double(table_bytes()) / double(1ULL << 30), double(avail) / double(1ULL << 30));
     }
 
+    // Whole files when the table fits; else the PLE shards' byte ranges in shard order up to the
+    // budget.
     struct PrewarmTarget {
         std::filesystem::path path;
-        void* addr         = nullptr;
+        void* addr         = nullptr;  // mapping address of byte `offset`
+        std::size_t offset = 0;
         std::size_t length = 0;
     };
     std::vector<PrewarmTarget> targets;
-    targets.reserve(mappings_.size());
-    for (const auto& m : mappings_) targets.push_back(PrewarmTarget{m.path, m.addr, m.length});
+    if (budget == ~std::uint64_t{0}) {
+        targets.reserve(mappings_.size());
+        for (const auto& m : mappings_) targets.push_back(PrewarmTarget{m.path, m.addr, 0, m.length});
+    } else {
+        for (const ShardLocation& loc : shard_locs_) {
+            if (budget == 0) break;
+            const MappedFile* mf = nullptr;
+            for (const auto& m : mappings_) {
+                if (m.path == loc.path) mf = &m;
+            }
+            if (mf == nullptr || loc.offset + loc.bytes > mf->length) continue;
+            // Page-align the start so the mincore residency check accepts the address.
+            const std::uint64_t start = loc.offset & ~std::uint64_t{4095};
+            const auto len            = static_cast<std::size_t>(
+                std::min<std::uint64_t>(loc.offset + loc.bytes - start, budget));
+            targets.push_back(PrewarmTarget{loc.path, static_cast<std::uint8_t*>(mf->addr) + start,
+                                            static_cast<std::size_t>(start), len});
+            budget -= len;
+        }
+    }
 
+    // A partial prewarm rechecks MemAvailable after each pause and every 256 MiB, and stops below
+    // the 8 GiB reserve (RAM used since startup leaves less room than the startup budget).
+    const bool recheck = budget != ~std::uint64_t{0};
     prewarm_stop_.store(false, std::memory_order_relaxed);
-    prewarm_thread_ = std::thread([this, targets = std::move(targets)] {
+    prewarm_thread_ = std::thread([this, recheck, targets = std::move(targets)] {
         constexpr std::size_t kChunkBytes = 4ULL << 20;  // 4 MiB async kernel prefetch chunks
+        constexpr std::size_t kCheckBytes = 256ULL << 20;
 #if defined(_WIN32)
         std::vector<std::uint8_t> buf(kChunkBytes);
 #endif
+        std::size_t since_check = 0;
+        bool below_reserve      = false;
+        const auto reserve_left = [&] {
+            since_check               = 0;
+            const std::uint64_t avail = query_mem_available_bytes();
+            if (avail >= kKeepBytes) return true;
+            spdlog::info("PLE page-cache prewarm stopped (MemAvailable {:.1f} GiB < 8 GiB kept)",
+                         double(avail) / double(1ULL << 30));
+            below_reserve = true;
+            return false;
+        };
         for (const auto& t : targets) {
-            if (prewarm_stop_.load(std::memory_order_relaxed)) return;
-            // Skip files already resident in OS page cache (avoids redundant I/O & L3 thrashing).
+            if (below_reserve || prewarm_stop_.load(std::memory_order_relaxed)) return;
+            // Skip ranges already resident in OS page cache (avoids redundant I/O & L3 thrashing).
             if (sys::mapping_mostly_resident(t.addr, t.length)) continue;
             const int fd = sys::open_read(t.path);
             if (fd < 0) continue;
-            std::size_t off = 0;
-            while (off < t.length && !prewarm_stop_.load(std::memory_order_relaxed)) {
+            std::size_t off = t.offset;
+            const std::size_t end = t.offset + t.length;
+            while (off < end && !prewarm_stop_.load(std::memory_order_relaxed)) {
+                bool paused = false;
                 while (prewarm_pause_.load(std::memory_order_relaxed) > 0 &&
                        !prewarm_stop_.load(std::memory_order_relaxed)) {
+                    paused = true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
                 if (prewarm_stop_.load(std::memory_order_relaxed)) break;
-                const std::size_t want = std::min(kChunkBytes, t.length - off);
+                if (recheck && (paused || since_check >= kCheckBytes) && !reserve_left()) break;
+                const std::size_t want = std::min(kChunkBytes, end - off);
+                since_check += want;
 #if defined(_WIN32)
                 const std::int64_t n = sys::pread(fd, buf.data(), want, off);
                 if (n <= 0) break;
