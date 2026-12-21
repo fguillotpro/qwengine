@@ -54,10 +54,22 @@ public:
 
     [[nodiscard]] std::size_t vram_bytes() const noexcept { return weights_buf_.bytes; }
     [[nodiscard]] std::size_t scratch_bytes() const noexcept { return scratch_buf_.bytes; }
+    // Whether encode_image would copy this image from the embedding cache.
+    [[nodiscard]] bool is_cached(uint64_t content_hash, int32_t grid_h, int32_t grid_w) const;
+    // Device bytes encoding uncached images of up to `max_patches` patches, adding
+    // `new_cache_bytes` of cacheable embeddings, may allocate beyond what the encoder holds now
+    // (at the peak: a grown scratch buffer is allocated before the old one is freed; the cache
+    // grows at most to its 64 MiB bound).
+    [[nodiscard]] std::size_t encode_growth_bytes(int32_t max_patches,
+                                                  std::size_t new_cache_bytes) const;
+    static constexpr std::size_t kEmbedCacheMaxBytes   = 64ULL << 20;
+    // Grows the scratch buffer to fit images of up to `max_patches` patches. Called once with a
+    // request's largest uncached image before encoding it, so its images never grow the scratch
+    // one after another (each growth briefly holds the old and the new buffer).
+    void ensure_scratch(int32_t max_patches);
 
 private:
     VisionEncoder() = default;
-    void ensure_scratch(int32_t max_patches);
 
     DeviceBuffer weights_buf_;
     const __nv_bfloat16* patch_proj_w_  = nullptr;  // [1152, 1536]
@@ -104,7 +116,6 @@ private:
         EmbedCacheKey key;
         DeviceBuffer buf;
     };
-    static constexpr std::size_t kEmbedCacheMaxBytes   = 64ULL << 20;
     static constexpr std::size_t kEmbedCacheMaxEntries = 16;
     std::list<EmbedCacheEntry> embed_lru_;
     std::unordered_map<EmbedCacheKey, std::list<EmbedCacheEntry>::iterator, EmbedCacheKeyHash>

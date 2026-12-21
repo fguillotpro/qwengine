@@ -5,6 +5,7 @@
 #include "kernels/dflash/dflash.h"
 #include "kernels/dflash/dmtp.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
@@ -168,6 +169,13 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   const std::size_t qsa_score_end = c.off;
   c.off = qsa_ws_base;
   w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
+  // Batched steps run B <= kMaxBatchSeqs sequences x W rows with B * W <= batch_rows.
+  for (int32_t W = 1; o.batch_rows > 0 && W <= std::min<int32_t>(o.batch_rows, kernels::kMaxBatchWidth);
+       ++W) {
+    const int32_t B = std::min<int32_t>(WorkspaceOptions::kMaxBatchSeqs, o.batch_rows / W);
+    if (B < 1) break;
+    w.attn_ws_bytes = std::max(w.attn_ws_bytes, kernels::qsa_attention_batched_workspace_bytes(B, W));
+  }
   w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
   const std::size_t qsa_end = std::max(qsa_score_end, c.off);
 
@@ -195,6 +203,12 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     void* p = c.bytes(kernels::moe_decode_workspace_bytes());
     if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
   }
+  if (o.batch_rows > dims::kMaxStepTokens) {
+    void* p = c.bytes(kernels::moe_grouped_workspace_bytes());
+    if (base) w.moe_grouped = kernels::make_moe_grouped_workspace(p);
+    w.gr_down_ws = c.bytes(kernels::gr_down_ksplit_workspace_bytes(
+        std::min<int32_t>(o.batch_rows, kernels::kGrDownKSplitMaxTokens)));
+  }
 
   w.c_record = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
 
@@ -212,8 +226,13 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_feat =
         c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashNumTaps * kernels::kDflashHidden);
     w.dflash_ctx = c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashHidden);
-    const std::size_t df_ctx_kv_rows = std::max<std::size_t>(
-        std::size_t(df_ctx), std::size_t(kernels::kDflashLayers) * dims::kMaxGraphWidth);
+    // dflash_context_proj writes every drafter layer's K/V rows of one step at once: the layers x
+    // the rows of a decode/verify step (a batched verify step has up to batch_rows).
+    const std::size_t proj_rows =
+        std::size_t(std::max<int32_t>(dims::kMaxGraphWidth, o.batch_rows));
+    const std::size_t df_ctx_kv_rows =
+        std::max<std::size_t>(std::size_t(df_ctx), std::size_t(kernels::kDflashLayers) * proj_rows);
+    w.dflash_ctx_kv_rows = static_cast<int32_t>(df_ctx_kv_rows);
     w.dflash_ctx_kv = c.take<__nv_bfloat16>(df_ctx_kv_rows * 2 * kernels::kDflashKvDim);
     constexpr std::size_t B = kernels::kDflashBlockSize;
     constexpr std::size_t S = kernels::kDflashDraftSlots;
@@ -276,6 +295,14 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
   w.sample_ws = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;
   w.accept_ws_bytes = kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxStepTokens - 1);
+  // Batched verify acceptance shares it (never in flight together with a single-sequence step).
+  for (int32_t W = 1; o.batch_rows > 0 && W <= std::min<int32_t>(o.batch_rows, dims::kMaxStepTokens);
+       ++W) {
+    const int32_t B = std::min<int32_t>(WorkspaceOptions::kMaxBatchSeqs, o.batch_rows / W);
+    if (B < 1) break;
+    w.accept_ws_bytes = std::max(
+        w.accept_ws_bytes, kernels::speculative_accept_batched_workspace_bytes(dims::kVocab, B, W));
+  }
   w.accept_ws = w.accept_ws_bytes ? c.bytes(w.accept_ws_bytes) : nullptr;
 
   *total = c.off;
@@ -299,6 +326,8 @@ Workspace WorkspaceBuffer::view(const WorkspaceOptions& options, void* memory, s
 void WorkspaceBuffer::initialize(const Workspace& w, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(w.r, 0, std::size_t(w.options.max_tokens) *
                             dims::kGrLowRankPadded * sizeof(__nv_bfloat16), stream));
+  // gr_down_ksplit's tile counters (the first 256 bytes) must start at zero.
+  if (w.gr_down_ws != nullptr) CUDA_CHECK(cudaMemsetAsync(w.gr_down_ws, 0, 256, stream));
 }
 
 WorkspaceBuffer::WorkspaceBuffer(const WorkspaceOptions& options) {

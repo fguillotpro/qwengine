@@ -4,6 +4,7 @@
 // (PLE at layer 1, attention GR, GDN or QSA mixer, MLP GR, GPU-resident NVFP4 MoE),
 // final mixer + lm_head, and the MTP draft layer. Every launch goes to the caller's stream;
 // nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
+#include "kernels/common/batch.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -17,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 
@@ -40,6 +42,67 @@ struct RuntimeAblation {
 };
 
 enum class Pass : uint8_t { Prefill, Decode, Verify };
+
+class BatchStateViews;  // model/batch_state.h
+
+// A batched decode step over B sequences (kernels/common/batch.h): StepIo::T = B * W rows with
+// row r = b*W + j of sequence b. Row-local layers (dense, MoE, norms, the PLE gate) run at T rows;
+// PLE conv, GDN and QSA state is reached through `views`. Only Pass::Decode with W = 1 so far.
+struct BatchStepIo {
+    const kernels::BatchSeq* seqs = nullptr;  // device [B], in place before the step's chain
+    const int32_t* row_positions  = nullptr;  // device [B*W], seqs[b].position + j
+    const int32_t* ple_history    = nullptr;  // device [B][2] {prev1, prev2} (VRAM-resident PLE)
+    const BatchStateViews* views  = nullptr;
+    int32_t B                     = 0;
+    int32_t W                     = 1;
+};
+
+// Batched DFlash2 drafting (Forward::dflash_draft_block_batched): scratch for up to
+// kernels::kDflashMaxBatchEntries draft blocks (BatchRunner owns it; see dflash_batch_scratch_bytes)
+// and the per-entry inputs / outputs, entry e's at pointer + e * stride.
+struct DflashBatchDraft {
+    __nv_bfloat16* x         = nullptr;  // [64][2048]
+    __nv_bfloat16* n         = nullptr;  // [64][2048]
+    __nv_bfloat16* conv_proj = nullptr;  // [64][512]
+    __nv_bfloat16* conv_in   = nullptr;  // [64][2048]
+    __nv_bfloat16* qkv       = nullptr;  // [64][2560]
+    __nv_bfloat16* q         = nullptr;  // [64][2048]
+    __nv_bfloat16* k         = nullptr;  // [64][256]
+    __nv_bfloat16* v         = nullptr;  // [64][256]
+    __nv_bfloat16* attn_out  = nullptr;  // [64][2048]
+    __nv_bfloat16* sub_out   = nullptr;  // [64][2048]
+    __nv_bfloat16* mlp_h     = nullptr;  // [64][6144]
+    float* attn_ws           = nullptr;  // 8 x dflash_attn_workspace_bytes
+    unsigned long long* topk_ws = nullptr;  // 8 x dflash_topk_workspace_bytes
+    float* topk_vals         = nullptr;  // [56][16]
+    int32_t* topk_ids        = nullptr;  // [56][16]
+    float* g                 = nullptr;  // [56][256]
+    float* supp_logits       = nullptr;  // [56][512]
+    int32_t* frontier        = nullptr;  // [8]
+
+    const int32_t* anchor    = nullptr;  int32_t anchor_stride = 0;
+    const int32_t* pos0      = nullptr;  int32_t pos0_stride   = 0;
+    const int32_t* add_count = nullptr;  int32_t add_stride    = 0;
+    const uint32_t* seq      = nullptr;  // [nb]
+    const kernels::SamplingConfig* cfg = nullptr;  // [nb], rewritten every step
+    int32_t* drafts          = nullptr;  int32_t drafts_stride = 0;
+    kernels::DraftDistribution* dists = nullptr;  // [nb][7]
+    const int32_t* supp_ids  = nullptr;  // entry e: + e * supp_stride
+    const int32_t* supp_count = nullptr;
+    int32_t supp_stride      = 0;
+
+    // Optional streams for the per-entry dense projections (kernel/qkv projections, draft head):
+    // entry e runs on lane[e % lanes], forked from and joined back into the drafting stream, so
+    // the small per-entry GEMMs overlap. Each runs the same kernel on the same rows either way.
+    static constexpr int32_t kMaxLanes = 8;
+    int32_t lanes                      = 0;
+    cudaStream_t lane[kMaxLanes]       = {};
+    cudaEvent_t lane_fork              = nullptr;
+    cudaEvent_t lane_join[kMaxLanes]   = {};
+};
+// Device bytes of the DflashBatchDraft scratch, and carving it from one allocation.
+std::size_t dflash_batch_scratch_bytes();
+void dflash_batch_scratch_carve(void* base, DflashBatchDraft& d);
 
 struct StepIo {
     int32_t T                          = 0;
@@ -67,6 +130,8 @@ struct StepIo {
     const __nv_bfloat16* vision_embeds = nullptr;  // device [vision_count][2048]
     const int32_t* vision_chunk_pos    = nullptr;  // device [vision_count] in [0, T)
     int32_t vision_count               = 0;
+    // Non-null: a batched step (T = batch->B * batch->W); `positions` are its row positions.
+    const BatchStepIo* batch           = nullptr;
 };
 
 struct ForwardContext {
@@ -130,9 +195,11 @@ public:
     // ctx_.loop is loaded (and executing the exact linear 0..39 loop with zero overhead when off).
     void all_layers(const StepIo& io, cudaStream_t s,
                     const std::function<void(int32_t)>& after_layer = {});
+    // batched: a BatchRunner step (B x W rows of several sequences), see gr_front.
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
-                     cudaStream_t s);
-    void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
+                     cudaStream_t s, bool batched = false);
+    void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s,
+                 bool batched = false);
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);
@@ -147,16 +214,38 @@ public:
     // Split decode/verify context KV materialization so fc + rmsnorm + 5x kv_proj run on
     // bg_stream concurrently with final_mixer + lm_head + speculative_accept, followed by a
     // single fused multi-layer ring write once licensed_count is ready.
-    void dflash_context_proj(int32_t T, cudaStream_t s);
+    // batched: the B x W verify rows of a BatchRunner step (the shapes' batched schedules).
+    void dflash_context_proj(int32_t T, cudaStream_t s, bool batched = false);
     void dflash_context_kv_write_all(int32_t T, const int32_t* pos0_dev,
                                      const int32_t* valid_count_dev, int32_t pos0_host,
                                      cudaStream_t s);
+    // Batched form: the B*W rows of dflash_context_proj(B*W) go to each sequence's own rings
+    // (rows j < n_commit[b * n_commit_stride] when n_commit is non-null).
+    void dflash_context_kv_write_all_batched(const BatchStepIo& batch, const int32_t* n_commit,
+                                             int32_t n_commit_stride, cudaStream_t s);
     // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
     void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
                             cudaStream_t s);
+    // dflash_draft_block for entry `entry` of a batched step: the context rings are
+    // batch.views->dflash()[batch.seqs[entry].slot] (resolved on the device, so one graph serves
+    // any slot assignment) and the out-of-vocabulary supplement is supp_ids/supp_count (device).
+    void dflash_draft_block_entry(const BatchStepIo& batch, int32_t entry, const int32_t* supp_ids,
+                                  const int32_t* supp_count, const int32_t* anchor_dev,
+                                  const int32_t* pos0_dev, const int32_t* add_count_dev,
+                                  const uint32_t* seq_dev,
+                                  const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
+                                  kernels::DraftDistribution* dists_out, bool use_draft_head,
+                                  cudaStream_t s);
+
+    // All batch.B entries' dflash_draft_block_entry in one pass: the row-local drafter kernels,
+    // attention, NVFP4 projections, top-k and selector run once over all entries; FP8/BF16 dense
+    // projections run per entry at 2.1's row counts. Every entry's drafts and distributions are
+    // bit-identical to dflash_draft_block_entry's. Needs the draft head (use_draft_head).
+    void dflash_draft_block_batched(const BatchStepIo& batch, const DflashBatchDraft& d,
+                                    cudaStream_t s);
 
     // DMTP: tap 4 = the target final-mixer output `mix` [T][2048] (rows 0..T-1 of the tap buffer).
     void dmtp_capture_final_tap(const __nv_bfloat16* mix, int32_t T, cudaStream_t s);
@@ -182,20 +271,41 @@ public:
     [[nodiscard]] const ForwardContext& context() const noexcept { return ctx_; }
 
 private:
+    void dflash_draft_block_impl(const int32_t* anchor_dev, const int32_t* pos0_dev,
+                                 const int32_t* add_count_dev, const uint32_t* seq_dev,
+                                 const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
+                                 kernels::DraftDistribution* dists_out, bool use_draft_head,
+                                 const BatchStepIo* batch, int32_t entry, const int32_t* supp_ids,
+                                 const int32_t* supp_count, cudaStream_t s);
     void dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
+    // Set while a BatchRunner step's layer / final mixer enqueues its projections: dense() then
+    // asks linear_fp8 for the batched schedules (rows of several sequences).
+    struct BatchedDenseScope {
+        bool& flag;
+        bool saved;
+        BatchedDenseScope(bool& f, bool on) : flag(f), saved(f) { flag = on; }
+        ~BatchedDenseScope() { flag = saved; }
+        BatchedDenseScope(const BatchedDenseScope&)            = delete;
+        BatchedDenseScope& operator=(const BatchedDenseScope&) = delete;
+    };
+    bool batched_dense_ = false;
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
-                  const Fp8Weight& down, cudaStream_t s);
+                  const Fp8Weight& down, cudaStream_t s, bool batched = false);
+    bool gr_down_ksplit_ok(int32_t T, const Fp8Weight& down) const;
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
-                 bool skip_norm = false);
+                 bool skip_norm = false, bool batched = false);
     void gr_read(const GrWeights& w, const float* X, int32_t T, __nv_bfloat16* mix_out,
-                 cudaStream_t s, bool skip_norm = false);
+                 cudaStream_t s, bool skip_norm = false, bool batched = false);
     void ple(const StepIo& io, cudaStream_t s);
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
              cudaStream_t s);
+    void qsa_batched(const QsaWeights& w, int32_t cache, const StepIo& io, cudaStream_t s);
+    void qsa_output(const QsaWeights& w, int32_t layer_idx, float* X, const StepIo& io,
+                    cudaStream_t s);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
     void dmtp_block_layer(int32_t l, cudaStream_t s);
@@ -203,7 +313,13 @@ private:
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                           cudaStream_t s);
 
-    cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
+    // What the caller puts on aux_stream. A BF16 projection of more than 16 rows on cuBLASLt needs
+    // more workspace than aux_stream's slice, so Any forks only steps of <= 16 rows. Fp8: FP8
+    // projections only (A16 below 256 rows takes no workspace). SmallBf16: K = 2048 BF16
+    // projections with a plain store, which batched steps run on the workspace-free tensor-core
+    // K-split. Both fork batched verify steps of up to 64 rows as well.
+    enum class AuxWork { Any, Fp8, SmallBf16 };
+    cudaStream_t fork_aux(const StepIo& io, cudaStream_t s, AuxWork work = AuxWork::Any);
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;

@@ -16,7 +16,7 @@
 namespace qwengine::model {
 
 struct WorkspaceOptions {
-  int32_t max_tokens = 4096;   // prefill chunk (>= 16)
+  int32_t max_tokens = 4096;   // prefill chunk (>= 16; ModelRuntime raises it to batch_rows)
   int32_t logit_rows = 16;     // rows of the FP32 logits buffer (>= 16)
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
@@ -24,6 +24,13 @@ struct WorkspaceOptions {
   bool has_dmtp = false;       // DMTP scratch (also carves the DFlash2 block, taps for all rows)
   bool has_loop = false;       // allocate recurrent-depth loop buffers
   int32_t loop_rank = 128;     // max(entry_rank, mixer_rank)
+  // Rows of a batched decode/verify step over several sequence slots (model/batch_runner.h; 0 =
+  // single sequence): B <= kMaxBatchSeqs sequences x W rows, B * W <= batch_rows. Widens the QSA
+  // attention split and batched acceptance workspaces, which batched steps size per row.
+  int32_t batch_rows = 0;
+  static constexpr int32_t kMaxBatchSeqs = 8;
+  // Rows of a batched step with --slots > 1 (logit_rows is raised to it).
+  static constexpr int32_t kBatchRows = 32;
 };
 
 struct Workspace {
@@ -68,6 +75,8 @@ struct Workspace {
   __nv_bfloat16* shared_h = nullptr;  // [T][640]
   float* y_shared = nullptr;          // [T][2560]
   kernels::MoeDecodeWorkspace moe_decode{};
+  kernels::MoeGroupedWorkspace moe_grouped{};  // batched verify steps of more than 8 rows only
+  void* gr_down_ws = nullptr;  // gr_down_ksplit (batched steps of more than 8 rows; zeroed once)
   kernels::MoePrefillWorkspace moe_prefill{};
 
   // PLE.
@@ -90,7 +99,10 @@ struct Workspace {
   int32_t dflash_max_ctx_rows = 0;        // min(max_tokens, kDflashRingCapacity)
   __nv_bfloat16* dflash_feat = nullptr;   // [dflash_max_ctx_rows][10240]
   __nv_bfloat16* dflash_ctx = nullptr;    // [dflash_max_ctx_rows][2048]
-  __nv_bfloat16* dflash_ctx_kv = nullptr; // [dflash_max_ctx_rows][512]
+  // [dflash_ctx_kv_rows][512]: >= dflash_max_ctx_rows, and >= kDflashLayers x the rows of a
+  // decode/verify step (dflash_context_proj).
+  int32_t dflash_ctx_kv_rows = 0;
+  __nv_bfloat16* dflash_ctx_kv = nullptr;
   __nv_bfloat16* dflash_x = nullptr;      // [8][2048]
   __nv_bfloat16* dflash_n = nullptr;      // [8][2048]
   __nv_bfloat16* dflash_conv_proj = nullptr;  // [8][512]
