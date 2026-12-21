@@ -90,6 +90,47 @@ double SpeculationController::expected_value(SpecSource source, int k, double lo
   return expected_tokens(source, k, lookup_prob(float(lookup_token_prob), 0)) / step_latency(1 + k);
 }
 
+// QWENGINE_SPEC_CONF="tau/kmin" verifies draft j only while
+// prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau (at least kmin drafts). Default 0.35/2;
+// "0" restores full width.
+// Slot j's decision must not use its own draft d_j: a rule on q_j(d_j) itself skews the
+// output toward drafts the proposal favours; this rule depends only on what is fixed
+// before d_j is drawn, so the output distribution remains exact.
+int SpeculationController::trim_dflash_width_rule(int kd, std::span<const float> mtp_conf,
+                                                  std::span<const float> mtp_conf_expected) {
+  struct ConfRule {
+    double tau = 0.35;
+    int kmin   = 2;
+    bool from_env = false;
+  };
+  static const ConfRule conf_rule = [] {
+    const char* e = std::getenv("QWENGINE_SPEC_CONF");
+    if (e == nullptr || e[0] == '\0') return ConfRule{0.35, 2, false};
+    char* end = nullptr;
+    const double tau = std::strtod(e, &end);
+    const int kmin = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 1;
+    return ConfRule{tau, std::max(1, kmin), true};
+  }();
+  if (conf_rule.tau > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
+    // Greedy DFlash2 emits exact softmax top-1 probability in both conf and conf_expected
+    // (whereas sampled mode emits q(d) and sum_x q(x)^2). Use calibrated 0.25 default for greedy
+    // while keeping 0.35 untouched for sampled mode unless QWENGINE_SPEC_CONF overrides both.
+    bool greedy_conf = !conf_rule.from_env && kd > 0;
+    for (int j = 0; greedy_conf && j < kd; ++j) {
+      if (mtp_conf[size_t(j)] != mtp_conf_expected[size_t(j)]) greedy_conf = false;
+    }
+    const double tau = greedy_conf ? 0.25 : conf_rule.tau;
+    double run = 1.0;
+    int k = 0;
+    while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= tau) {
+      run *= double(mtp_conf[size_t(k)]);
+      ++k;
+    }
+    kd = std::min(kd, std::max(k, conf_rule.kmin));
+  }
+  return kd;
+}
+
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
                                            float lookup_token_prob, int lookup_window,
                                            std::span<const float> mtp_conf,
@@ -104,44 +145,8 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
     return expected_tokens(source, k, p) / step_latency(1 + k);
   };
 
-  // QWENGINE_SPEC_CONF="tau/kmin" verifies draft j only while
-  // prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau (at least kmin drafts). Default 0.35/2;
-  // "0" restores full width.
-  // Slot j's decision must not use its own draft d_j: a rule on q_j(d_j) itself skews the
-  // output toward drafts the proposal favours; this rule depends only on what is fixed
-  // before d_j is drawn, so the output distribution remains exact.
   const auto trim_dflash_width = [&](int kd) {
-    struct ConfRule {
-      double tau = 0.35;
-      int kmin   = 2;
-      bool from_env = false;
-    };
-    static const ConfRule conf_rule = [] {
-      const char* e = std::getenv("QWENGINE_SPEC_CONF");
-      if (e == nullptr || e[0] == '\0') return ConfRule{0.35, 2, false};
-      char* end = nullptr;
-      const double tau = std::strtod(e, &end);
-      const int kmin = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 1;
-      return ConfRule{tau, std::max(1, kmin), true};
-    }();
-    if (conf_rule.tau > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
-      // Greedy DFlash2 emits exact softmax top-1 probability in both conf and conf_expected
-      // (whereas sampled mode emits q(d) and sum_x q(x)^2). Use calibrated 0.25 default for greedy
-      // while keeping 0.35 untouched for sampled mode unless QWENGINE_SPEC_CONF overrides both.
-      bool greedy_conf = !conf_rule.from_env && kd > 0;
-      for (int j = 0; greedy_conf && j < kd; ++j) {
-        if (mtp_conf[size_t(j)] != mtp_conf_expected[size_t(j)]) greedy_conf = false;
-      }
-      const double tau = greedy_conf ? 0.25 : conf_rule.tau;
-      double run = 1.0;
-      int k = 0;
-      while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= tau) {
-        run *= double(mtp_conf[size_t(k)]);
-        ++k;
-      }
-      kd = std::min(kd, std::max(k, conf_rule.kmin));
-    }
-    return kd;
+    return trim_dflash_width_rule(kd, mtp_conf, mtp_conf_expected);
   };
 
   if (mode_ == SpeculationMode::DFlash) {
@@ -200,6 +205,48 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
         ++probes_;
       }
     }
+  }
+  ++stats_[size_t(best.source)].decisions;
+  return best;
+}
+
+SpecDecision SpeculationController::decide_batched(int kcap, int mtp_drafts_available,
+                                                   int lookup_drafts_available,
+                                                   float lookup_token_prob,
+                                                   std::span<const float> mtp_conf,
+                                                   std::span<const float> mtp_conf_expected) {
+  kcap = std::max(0, kcap);
+  const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
+                       mode_ == SpeculationMode::DFlash;
+  const bool use_lookup = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Lookup;
+  const int kmtp = use_mtp ? std::min(std::clamp(mtp_drafts_available, 0, max_mtp_), kcap) : 0;
+  const int klook =
+      use_lookup ? std::min(std::clamp(lookup_drafts_available, 0, max_lookup_), kcap) : 0;
+  const double p = lookup_prob(lookup_token_prob, 0);
+  const auto value = [&](SpecSource source, int k) {
+    return expected_tokens(source, k, p) / step_latency(1 + k);
+  };
+  const bool dflash_mode = max_mtp_ > kMaxMtpDrafts;
+  SpecDecision best{SpecSource::None, 0, 1.0 / step_latency(1)};
+  if (mode_ == SpeculationMode::DFlash) {
+    if (kmtp > 0) best = {SpecSource::Mtp, kmtp, value(SpecSource::Mtp, kmtp)};
+  } else {
+    // decide()'s walk at the capped widths.
+    for (int k = 1; k <= std::max(kmtp, klook); ++k) {
+      if (k <= kmtp && (!dflash_mode || k == kmtp)) {
+        const double v = value(SpecSource::Mtp, k);
+        if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Mtp, k, v};
+      }
+      if (k <= klook) {
+        const double v = value(SpecSource::Lookup, k);
+        if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Lookup, k, v};
+      }
+    }
+  }
+  if ((dflash_mode || mode_ == SpeculationMode::DFlash) && best.source == SpecSource::Mtp) {
+    best.k = trim_dflash_width_rule(best.k, mtp_conf, mtp_conf_expected);
+    if (best.k == 0) best = {SpecSource::None, 0, 1.0 / step_latency(1)};
+    else best.value = value(SpecSource::Mtp, best.k);
   }
   ++stats_[size_t(best.source)].decisions;
   return best;

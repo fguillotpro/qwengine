@@ -31,12 +31,13 @@ int parse_nonnegative_int(const char* text, const char* label) {
 }
 
 float parse_float_in(const char* text, const char* label, float lo, float hi) {
-    char* end          = nullptr;
-    const double value = std::strtod(text, &end);
-    if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
+    char* end           = nullptr;
+    const double value  = std::strtod(text, &end);
+    const float rounded = static_cast<float>(value);  // bounds compare in float (0.05 == 0.05F)
+    if (end == text || *end != '\0' || !(rounded >= lo) || !(rounded <= hi)) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
-    return static_cast<float>(value);
+    return rounded;
 }
 
 std::uint64_t parse_u64(const char* text, const char* label) {
@@ -180,6 +181,16 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
             throw std::invalid_argument("--max-active must be in [1,16]");
         }
         options.max_active = ma;
+    } else if (arg == "--max-batch") {
+        const std::uint32_t mb = parse_u32(value("--max-batch"), "max-batch");
+        if (mb < 1 || mb > 8) {
+            throw std::invalid_argument("--max-batch must be in [1,8]");
+        }
+        options.max_batch = mb;
+    } else if (arg == "--prefill-share") {
+        options.prefill_share = parse_float_in(value("--prefill-share"), "prefill-share", 0.05F, 1.0F);
+    } else if (arg == "--prefill-burst-ms") {
+        options.prefill_burst_ms = parse_u32(value("--prefill-burst-ms"), "prefill-burst-ms");
     } else if (arg == "--kv-cache-dir") {
         options.kv_cache_dir = value("--kv-cache-dir");
     } else if (arg == "--kv-cache-max-gb") {
@@ -245,6 +256,13 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.max_active > options.sequence_slots) {
         throw std::invalid_argument("--max-active cannot exceed --slots");
     }
+    if (options.max_batch < 1 || options.max_batch > 8) {
+        throw std::invalid_argument("--max-batch must be in [1,8]");
+    }
+    if (options.max_batch > options.max_active) {
+        throw std::invalid_argument(
+            "--max-batch cannot exceed --max-active (batched steps run the active requests)");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -268,9 +286,17 @@ std::string engine_flags_usage() {
            "  --snapshots N             session snapshot slots (default 6)\n"
            "  --branches N              max parked RAM branch snapshots [0,256] (default 16; 0=off)\n"
            "  --slots N                 VRAM-resident sequence slots [1,16] (default 1); each\n"
-           "                            slot's KV grows on demand up to --ctx, and --ctx auto\n"
-           "                            budgets every slot at full context\n"
+           "                            slot's KV grows on demand up to --ctx; --ctx auto budgets\n"
+           "                            one slot at full context and VRAM admission the rest\n"
            "  --max-active N            max interleaved active requests [1,slots] (default 1)\n"
+           "  --max-batch N             decode up to N active requests in one batched step\n"
+           "                            [1,min(8,max-active)] (default 1 = one request per step)\n"
+           "  --prefill-share F         with --max-active > 1: once a prompt has prefilled for\n"
+           "                            --prefill-burst-ms, its prefill takes at most this share of\n"
+           "                            the GPU while other requests decode [0.05,1] (default 1 =\n"
+           "                            prefill turns never wait; 0.5 = about half speed for them)\n"
+           "  --prefill-burst-ms N      prefill time per prompt before --prefill-share applies\n"
+           "                            (default 500)\n"
            "  --kv-cache-dir PATH       persist KV prefix snapshots on disk across restarts (off by default)\n"
            "  --kv-cache-max-gb N       max disk KV prefix cache size in GiB [1,1024] (default 8)\n"
            "  --device N                CUDA device (default 0)\n"

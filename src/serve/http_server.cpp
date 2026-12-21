@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -42,8 +43,11 @@ void write_internal_error(const httplib::Request& req, httplib::Response& res,
 
 HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger)
     : options_(std::move(options)), logger_(std::move(logger)) {
-    // One active request plus the FIFO; one extra worker answers health/models while busy.
-    const std::size_t queued_requests = 1U + options_.engine.max_pending_requests;
+    // The engine's active requests plus its FIFO; one extra worker answers health/models while
+    // busy.
+    const std::size_t queued_requests =
+        static_cast<std::size_t>(std::max<std::uint32_t>(1, options_.engine.max_active)) +
+        options_.engine.max_pending_requests;
     const std::size_t worker_count    = queued_requests + 1;
     server_.new_task_queue            = [queued_requests, worker_count] {
         return new httplib::ThreadPool(worker_count, worker_count, queued_requests);
@@ -100,9 +104,18 @@ void HttpServer::run_stats_reporter() {
         const auto prefill   = current.computed_prefill_tokens - previous.computed_prefill_tokens;
         const auto decode    = current.committed_decode_tokens - previous.committed_decode_tokens;
         if ((prefill != 0 || decode != 0) && seconds > 0.0) {
-            logger_->info("stats prefill {:.1f} tok/s decode {:.1f} tok/s ple-lookups {} waiting {}",
-                          prefill / seconds, decode / seconds, current.ple_lookups,
-                          current.waiting_requests);
+            if (current.batched_steps == 0) {
+                logger_->info(
+                    "stats prefill {:.1f} tok/s decode {:.1f} tok/s ple-lookups {} waiting {}",
+                    prefill / seconds, decode / seconds, current.ple_lookups,
+                    current.waiting_requests);
+            } else {
+                logger_->info("stats prefill {:.1f} tok/s decode {:.1f} tok/s ple-lookups {} "
+                              "waiting {} batched {} steps {} rows",
+                              prefill / seconds, decode / seconds, current.ple_lookups,
+                              current.waiting_requests, current.batched_steps,
+                              current.batched_rows);
+            }
         }
         previous      = current;
         previous_time = now;
