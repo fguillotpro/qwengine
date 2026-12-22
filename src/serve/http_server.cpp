@@ -189,8 +189,13 @@ void HttpServer::register_routes() {
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         const bool available = service_ != nullptr && service_->is_available();
         res.status           = available ? 200 : 503;
-        res.set_content(nlohmann::json{{"status", available ? "ok" : "unavailable"}}.dump(),
-                        "application/json");
+        nlohmann::json body  = {{"status", available ? "ok" : "unavailable"}};
+        if (service_ != nullptr) {
+            const qwengine::RuntimeStats stats = service_->runtime_stats();
+            body["active_request"]             = stats.active_request;
+            body["waiting_requests"]           = stats.waiting_requests;
+        }
+        res.set_content(body.dump(), "application/json");
     });
     server_.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
         handle_models(req, res);
