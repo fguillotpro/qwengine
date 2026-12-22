@@ -484,7 +484,8 @@ private:
                                 const std::vector<engine::VisionSpan>& seq_vision,
                                 const std::vector<std::int32_t>& prompt,
                                 const std::vector<engine::VisionSpan>& prompt_vision,
-                                const model::KvSpill* spill = nullptr);
+                                const model::KvSpill* spill = nullptr,
+                                std::int32_t* out_disk_pos  = nullptr);
     bool step_prefill(ActiveRequest& ar, bool other_active);
     // Whether the head of the queue may start now: VRAM admission is not holding it (a held
     // request waits for an active one to finish, which a solo prefill yielding cannot bring).
@@ -1040,7 +1041,8 @@ std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
                                           const std::vector<engine::VisionSpan>& seq_vision,
                                           const std::vector<std::int32_t>& prompt,
                                           const std::vector<engine::VisionSpan>& prompt_vision,
-                                          const model::KvSpill* spill) {
+                                          const model::KvSpill* spill,
+                                          std::int32_t* out_disk_pos) {
     if (spill != nullptr && spill->empty()) spill = nullptr;
     const std::size_t lcp =
         engine::common_prefix_with_vision(seq, prompt, seq_vision, prompt_vision);
@@ -1049,6 +1051,7 @@ std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
     const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
     const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
     const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
+    if (out_disk_pos != nullptr) *out_disk_pos = disk_pos;
     const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
     const bool use_branch       = !use_disk && ram_pos > live_pos;
     const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
@@ -1209,13 +1212,15 @@ void Engine::Impl::process(RequestState& rq) {
     }
     runner_->set_sampling(sampling);
 
-    std::int32_t reused = 0;
+    std::int32_t reused   = 0;
+    std::int32_t disk_pos = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
             reused = restore_prefix(
                 *active_linear_, seq_, seq_vision_, prompt, prompt_vision,
                 slot_ctx_.empty() ? nullptr
-                                  : &slot_ctx_[static_cast<std::size_t>(active_engine_slot_)].spill);
+                                  : &slot_ctx_[static_cast<std::size_t>(active_engine_slot_)].spill,
+                &disk_pos);
         }
         if (!slot_ctx_.empty()) drop_spill(slot_ctx_[static_cast<std::size_t>(active_engine_slot_)]);
         if (reused == 0) {
@@ -1319,8 +1324,11 @@ void Engine::Impl::process(RequestState& rq) {
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
+        constexpr std::int32_t kDiskCheckpointStride = 16384;
         const bool capture_prompt_disk =
-            may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 256 && reused < (n - 1) &&
+            may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 4096 &&
+            reused < (n - 1) &&
+            ((disk_pos == 0 && (n - 1) >= 4096) || ((n - 1) - disk_pos >= kDiskCheckpointStride)) &&
             !sessions_->has_disk_prefix(prompt, n - 1, seq_vision_);
         try {
             model::EncodedVisionBatch encoded_vision;
@@ -1569,12 +1577,17 @@ void Engine::Impl::process(RequestState& rq) {
     rq.finish(std::move(result));
 
     // Persist KV prefix snapshots to disk AFTER delivering the complete reply (zero decode cost).
+    // Throttle to >= 16K-token checkpoint strides and never write both prompt + generation on one turn.
     if (may_write_disk_cache(sessions_->disk_cache_enabled(), rq)) {
+        constexpr std::int32_t kDiskCheckpointStride = 16384;
+        std::int32_t last_saved_disk                 = disk_pos;
         if (!prompt_disk_payload.empty()) {
             sessions_->save_disk_raw(prompt_disk_pos, prompt_disk_hist, prompt, prompt_disk_payload,
                                      prompt_disk_delta, seq_vision_);
+            last_saved_disk = std::max(last_saved_disk, prompt_disk_pos);
         }
-        if (!rq.cancelled.load() && rt_->position() >= n + 256) {
+        if (!rq.cancelled.load() && rt_->position() >= n + 256 &&
+            rt_->position() - last_saved_disk >= kDiskCheckpointStride) {
             sessions_->save_disk_branch(*rt_, seq_, seq_vision_);
         }
     }
@@ -1638,6 +1651,7 @@ struct Engine::Impl::ActiveRequest {
     std::uint32_t effective   = 0;
     FinishReason limit_reason = FinishReason::OutputLimit;
     std::int32_t reused       = 0;
+    std::int32_t disk_pos     = 0;
     std::int32_t prefill_pos  = 0;
     std::int32_t min_snap_pos = 0;
     bool capture_prompt_disk  = false;
@@ -1815,14 +1829,15 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     active_engine_slot_ = chosen;
     active_linear_      = sc.linear.get();
 
-    std::int32_t reused = 0;
+    std::int32_t reused   = 0;
+    std::int32_t disk_pos = 0;
     try {
         rt_->bind_slot(chosen);
         runner_->bind_slot(chosen);
         runner_->set_sampling(sampling);
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
             reused = restore_prefix(*sc.linear, sc.seq, sc.seq_vision, prompt, prompt_vision,
-                                    &sc.spill);
+                                    &sc.spill, &disk_pos);
         }
         drop_spill(sc);
         if (reused == 0) {
@@ -1877,6 +1892,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     sc.seq.assign(prompt.begin(), prompt.end());
     sc.seq_vision = std::move(prompt_vision);
     ar->reused                      = reused;
+    ar->disk_pos                    = disk_pos;
     ar->prefill_pos                 = reused;
     ar->result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
@@ -1885,8 +1901,11 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     const std::int32_t snap_slots = static_cast<std::int32_t>(sc.linear->slots());
     ar->min_snap_pos =
         snap_slots > 0 ? std::max<std::int32_t>(0, n - snap_slots * engine::kSnapshotInterval) : n;
+    constexpr std::int32_t kDiskCheckpointStride = 16384;
     ar->capture_prompt_disk =
-        may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 256 && reused < (n - 1) &&
+        may_write_disk_cache(sessions_->disk_cache_enabled(), rq) && (n - 1) >= 4096 &&
+        reused < (n - 1) &&
+        ((disk_pos == 0 && (n - 1) >= 4096) || ((n - 1) - disk_pos >= kDiskCheckpointStride)) &&
         !sessions_->has_disk_prefix(prompt, n - 1, sc.seq_vision);
     ar->lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
                          options.speculative.backend == SpeculativeBackend::Lookup;
@@ -2926,11 +2945,15 @@ void Engine::Impl::finish_active(ActiveRequest& ar) {
     rq.finish(std::move(ar.result));
 
     if (may_write_disk_cache(sessions_->disk_cache_enabled(), rq)) {
+        constexpr std::int32_t kDiskCheckpointStride = 16384;
+        std::int32_t last_saved_disk                 = ar.disk_pos;
         if (!ar.prompt_disk_payload.empty()) {
             sessions_->save_disk_raw(ar.prompt_disk_pos, ar.prompt_disk_hist, rq.prompt.token_ids,
                                      ar.prompt_disk_payload, ar.prompt_disk_delta, sc.seq_vision);
+            last_saved_disk = std::max(last_saved_disk, ar.prompt_disk_pos);
         }
-        if (!rq.cancelled.load() && rt_->position() >= ar.n + 256) {
+        if (!rq.cancelled.load() && rt_->position() >= ar.n + 256 &&
+            rt_->position() - last_saved_disk >= kDiskCheckpointStride) {
             sessions_->save_disk_branch(*rt_, sc.seq, sc.seq_vision);
         }
     }
