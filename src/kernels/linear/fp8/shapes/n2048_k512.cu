@@ -49,5 +49,12 @@ const Fp8ShapeEntry kFp8N2048K512{
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Block64>,
     256,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>};
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>,
+    // Batched steps: 9..32 rows, 2.7-2.8 us vs 3.1-5.0 us (SIMT C16 at 9..16).
+    launch_fp8_a16_batched<
+        launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>,
+        launch_fp8_a16_gemm_pdl<Geometry, kKind, Fp8A16GemmTile32x16K128>,
+        launch_fp8_a16_gemm_pdl<Geometry, kKind, Fp8A16GemmTile32x16K128>,
+        launch_fp8_a16_gemm_pdl<Geometry, kKind, Fp8A16GemmTile32x16K128>,
+        launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>>};
 } // namespace qwengine::kernels::detail

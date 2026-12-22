@@ -47,5 +47,13 @@ const Fp8ShapeEntry kFp8N1024K2048{
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Block64>,
     256,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>};
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>,
+    // Batched steps: 9..32 rows split K over a 4-CTA cluster (16 rows 8.4 -> 3.4 us, 32 rows
+    // 7.5 -> 5.3-5.9 us in a verify graph), 33..64 rows the 32x16 GEMM.
+    launch_fp8_a16_batched<
+        launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>,
+        launch_fp8_ksplit<Geometry, kKind, 16, Fp8A16KSplitBatched<8, 16, 2, 4>>,
+        launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<8, 32, 1, 4>>,
+        launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<8, 32, 1, 4>>,
+        launch_fp8_a16_gemm_pdl<Geometry, kKind, Fp8A16GemmTile32x16K128>>};
 } // namespace qwengine::kernels::detail

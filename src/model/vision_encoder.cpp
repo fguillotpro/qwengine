@@ -24,6 +24,39 @@ struct TensorPlan {
     const __nv_bfloat16** dst_ptr = nullptr;
 };
 
+// Scratch buffer of ensure_scratch(cap) (cap = max(patches, 4096)): slice offsets and the total.
+struct ScratchLayout {
+    std::size_t patches = 0, x = 0, norm = 0, wide = 0, q = 0, k = 0, v = 0, tmp = 0, total = 0;
+};
+
+ScratchLayout scratch_layout(int32_t cap) {
+    const auto bytes_bf16 = [](int64_t elems) -> std::size_t {
+        return align_up(static_cast<std::size_t>(elems) * sizeof(__nv_bfloat16));
+    };
+    const std::size_t sz_patches = bytes_bf16(int64_t(cap) * dims::kVisionPatchDim);  // 1536
+    const std::size_t sz_x       = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
+    const std::size_t sz_norm    = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
+    // Shared between qkv [N, 3456], mlp_fc1 [N, 4304], and merger_fc1 [N/4, 4608] (N * 1152).
+    const std::size_t sz_wide    = bytes_bf16(int64_t(cap) * dims::kVisionInter);     // 4304
+    const std::size_t sz_qkv_one = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
+    const std::size_t sz_tmp     = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
+
+    ScratchLayout l;
+    std::size_t off = 0;
+    l.patches = off; off += sz_patches;
+    l.x       = off; off += sz_x;
+    l.norm    = off; off += sz_norm;
+    l.wide    = off; off += sz_wide;
+    l.q       = off; off += sz_qkv_one;
+    l.k       = off; off += sz_qkv_one;
+    l.v       = off; off += sz_qkv_one;
+    l.tmp     = off; off += sz_tmp;
+    l.total   = off;
+    return l;
+}
+
+constexpr int32_t kMinScratchPatches = 4096;  // avoids repeated reallocs on small images
+
 }  // namespace
 
 std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& sf,
@@ -114,41 +147,36 @@ std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& s
 
 void VisionEncoder::ensure_scratch(int32_t max_patches) {
     if (max_patches <= scratch_cap_patches_) return;
-    // Grow cleanly (minimum 4096 patches to avoid repeated reallocs on small images).
-    const int32_t cap = std::max<int32_t>(max_patches, 4096);
-    const auto bytes_bf16 = [](int64_t elems) -> std::size_t {
-        return align_up(static_cast<std::size_t>(elems) * sizeof(__nv_bfloat16));
-    };
-
-    const std::size_t sz_patches = bytes_bf16(int64_t(cap) * dims::kVisionPatchDim);  // 1536
-    const std::size_t sz_x       = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
-    const std::size_t sz_norm    = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
-    // Shared between qkv [N, 3456], mlp_fc1 [N, 4304], and merger_fc1 [N/4, 4608] (N * 1152).
-    const std::size_t sz_wide    = bytes_bf16(int64_t(cap) * dims::kVisionInter);     // 4304
-    const std::size_t sz_qkv_one = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
-    const std::size_t sz_tmp     = bytes_bf16(int64_t(cap) * dims::kVisionHidden);    // 1152
-
-    std::size_t off = 0;
-    const std::size_t off_patches = off; off += sz_patches;
-    const std::size_t off_x       = off; off += sz_x;
-    const std::size_t off_norm    = off; off += sz_norm;
-    const std::size_t off_wide    = off; off += sz_wide;
-    const std::size_t off_q       = off; off += sz_qkv_one;
-    const std::size_t off_k       = off; off += sz_qkv_one;
-    const std::size_t off_v       = off; off += sz_qkv_one;
-    const std::size_t off_tmp     = off; off += sz_tmp;
-
-    scratch_buf_         = DeviceBuffer(off);
+    const int32_t cap      = std::max<int32_t>(max_patches, kMinScratchPatches);
+    const ScratchLayout l  = scratch_layout(cap);
+    scratch_buf_         = DeviceBuffer(l.total);
     scratch_cap_patches_ = cap;
     auto* base           = static_cast<unsigned char*>(scratch_buf_.p);
-    ws_patches_          = reinterpret_cast<__nv_bfloat16*>(base + off_patches);
-    ws_x_                = reinterpret_cast<__nv_bfloat16*>(base + off_x);
-    ws_norm_             = reinterpret_cast<__nv_bfloat16*>(base + off_norm);
-    ws_qkv_              = reinterpret_cast<__nv_bfloat16*>(base + off_wide);
-    ws_q_                = reinterpret_cast<__nv_bfloat16*>(base + off_q);
-    ws_k_                = reinterpret_cast<__nv_bfloat16*>(base + off_k);
-    ws_v_                = reinterpret_cast<__nv_bfloat16*>(base + off_v);
-    ws_tmp_              = reinterpret_cast<__nv_bfloat16*>(base + off_tmp);
+    ws_patches_          = reinterpret_cast<__nv_bfloat16*>(base + l.patches);
+    ws_x_                = reinterpret_cast<__nv_bfloat16*>(base + l.x);
+    ws_norm_             = reinterpret_cast<__nv_bfloat16*>(base + l.norm);
+    ws_qkv_              = reinterpret_cast<__nv_bfloat16*>(base + l.wide);
+    ws_q_                = reinterpret_cast<__nv_bfloat16*>(base + l.q);
+    ws_k_                = reinterpret_cast<__nv_bfloat16*>(base + l.k);
+    ws_v_                = reinterpret_cast<__nv_bfloat16*>(base + l.v);
+    ws_tmp_              = reinterpret_cast<__nv_bfloat16*>(base + l.tmp);
+}
+
+bool VisionEncoder::is_cached(uint64_t content_hash, int32_t grid_h, int32_t grid_w) const {
+    return content_hash != 0 &&
+           embed_index_.find(EmbedCacheKey{content_hash, grid_h, grid_w}) != embed_index_.end();
+}
+
+std::size_t VisionEncoder::encode_growth_bytes(int32_t max_patches,
+                                               std::size_t new_cache_bytes) const {
+    std::size_t bytes = 0;
+    if (max_patches > scratch_cap_patches_) {
+        // The grown scratch is allocated before the old one is freed.
+        bytes += scratch_layout(std::max<int32_t>(max_patches, kMinScratchPatches)).total;
+    }
+    const std::size_t cache_room =
+        kEmbedCacheMaxBytes > embed_cache_bytes_ ? kEmbedCacheMaxBytes - embed_cache_bytes_ : 0;
+    return bytes + std::min(new_cache_bytes, cache_room);
 }
 
 void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,

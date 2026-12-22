@@ -118,6 +118,17 @@ public:
                              std::uint8_t* staging);
     void gather_tokens_finish();
 
+    // gather_tokens_begin for T <= 32 rows of different sequences (one batched decode step): row t
+    // hashes tokens[t] after histories[t]. Same staging layout [T][16][row_bytes()]; finish with
+    // gather_tokens_finish().
+    void gather_rows_begin(const std::int32_t* tokens, const NgramHistory* histories, int T,
+                           std::uint8_t* staging);
+    // Batched verify (B * W <= 32 rows, one async gather): rows b*W .. b*W+W-1 are sequence b's tokens
+    // tokens[b*W ..] hashed in order after histories[b], as gather_tokens_begin hashes one
+    // sequence's W tokens. Same staging layout; finish with gather_tokens_finish().
+    void gather_seqs_begin(const std::int32_t* tokens, int W, const NgramHistory* histories, int B,
+                           std::uint8_t* staging);
+
 private:
     struct MappedFile {
         std::filesystem::path path;
@@ -142,6 +153,8 @@ private:
                       std::size_t end) const noexcept;
     void run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
                         std::size_t chunk) noexcept;
+    // Hands async_ids_[0, n) to the worker pool (the caller waited for stragglers).
+    void dispatch_async(std::uint8_t* staging, std::size_t n);
 
     PleParams params_{};
     bool int4_                  = false;
@@ -155,7 +168,10 @@ private:
     std::uint64_t lookups_ = 0;
 
     // Lightweight persistent work-stealing worker pool for parallel PLE gathers.
-    static constexpr int kAsyncMaxT = 16;
+    // Rows of one async gather: gather_tokens_begin keeps 2.1's 16-row limit (larger T falls back
+    // to the synchronous gather); the batched gathers take up to 32 rows in one dispatch.
+    static constexpr int kAsyncTokensMaxT = 16;
+    static constexpr int kAsyncMaxT       = 32;
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
     std::vector<std::thread> workers_;

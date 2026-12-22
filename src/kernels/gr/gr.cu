@@ -6,6 +6,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
@@ -67,9 +68,11 @@ __global__ __launch_bounds__(kThreads) void gr_norm_kernel(const float* __restri
                                                            __nv_bfloat16* __restrict__ xn,
                                                            float* __restrict__ inj) {
     __shared__ float4 scratch[kWarps];
+    pdl_wait();
+    pdl_trigger();
     const int token = static_cast<int>(blockIdx.x);
     const int d0    = static_cast<int>(threadIdx.x) * kVector;
-    const float* xt = x + static_cast<std::int64_t>(token) * kWidth;
+    const float* xt = pdl_coherent(x) + static_cast<std::int64_t>(token) * kWidth;
 
     const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
     float v[kStreams][kVector];
@@ -828,12 +831,61 @@ gr_norm_down_cta_kernel(const float* __restrict__ x, int tokens, const float* __
     }
 }
 
+// gr_norm_kernel<false> for batched verify steps with one CTA per (token, stream): the same thread
+// mapping, FMA chain and reduction tree (block_sum4 keeps each component's tree whatever the others
+// hold; they are zero here), so Xn is bit-identical at a quarter of the per-thread work. The
+// inject projection runs in gr_down_ksplit's extra CTAs (ks_inject_token), off the critical path.
+__global__ __launch_bounds__(kThreads) void gr_norm_split_kernel(const float* __restrict__ x,
+                                                                 const float* __restrict__ hc_norm,
+                                                                 __nv_bfloat16* __restrict__ xn) {
+    __shared__ float4 scratch[kWarps];
+    const int token = static_cast<int>(blockIdx.x) / kStreams;
+    const int s     = static_cast<int>(blockIdx.x) % kStreams;
+    const int d0    = static_cast<int>(threadIdx.x) * kVector;
+    // The norm weights do not depend on the predecessor: request them before pdl_wait().
+    const uint4 hau = l2::ld_stream<l2::Evict::none>(hc_norm + s * kHidden + d0, 0);
+    const uint4 hbu = l2::ld_stream<l2::Evict::none>(hc_norm + s * kHidden + d0 + 4, 0);
+    pdl_wait();
+    pdl_trigger();
+
+    const float* xt = pdl_coherent(x) + static_cast<std::int64_t>(token) * kWidth + s * kHidden;
+    const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
+    const uint4 au = l2::ld_stream<l2::Evict::first>(xt + d0, pol_first);
+    const uint4 bu = l2::ld_stream<l2::Evict::first>(xt + d0 + 4, pol_first);
+    const float4 a = *reinterpret_cast<const float4*>(&au);
+    const float4 b = *reinterpret_cast<const float4*>(&bu);
+    const float v[kVector] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < kVector; ++i) ss = fmaf(v[i], v[i], ss);
+    const float4 sums = block_sum4<false>(make_float4(s == 0 ? ss : 0.f, s == 1 ? ss : 0.f,
+                                                      s == 2 ? ss : 0.f, s == 3 ? ss : 0.f),
+                                          scratch);
+    const float sum = s == 0 ? sums.x : s == 1 ? sums.y : s == 2 ? sums.z : sums.w;
+    const float rs  = rsqrtf(sum / kHidden + dims::kRmsEps);
+
+    const float4 ha = *reinterpret_cast<const float4*>(&hau);
+    const float4 hb = *reinterpret_cast<const float4*>(&hbu);
+    const float h[kVector] = {ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w};
+    std::uint32_t packed[kVector / 2];
+#pragma unroll
+    for (int i = 0; i < kVector; i += 2) {
+        const __nv_bfloat16 lo = __float2bfloat16_rn(v[i] * rs * h[i]);
+        const __nv_bfloat16 hi = __float2bfloat16_rn(v[i + 1] * rs * h[i + 1]);
+        packed[i / 2] = static_cast<std::uint32_t>(__bfloat16_as_ushort(lo)) |
+                        (static_cast<std::uint32_t>(__bfloat16_as_ushort(hi)) << 16);
+    }
+    store_vec(xn + static_cast<std::int64_t>(token) * kWidth + s * kHidden + d0,
+              make_uint4(packed[0], packed[1], packed[2], packed[3]));
+}
+
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15) == 0; }
 
 } // namespace
 
 void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
-             const __nv_bfloat16* inject, __nv_bfloat16* Xn, float* inj, cudaStream_t stream) {
+             const __nv_bfloat16* inject, __nv_bfloat16* Xn, float* inj, cudaStream_t stream,
+             bool pdl, bool split) {
     if (tokens <= 0) throw std::invalid_argument("gr_norm: tokens must be positive");
     if (X == nullptr || hc_norm == nullptr || Xn == nullptr || (inject != nullptr && inj == nullptr)) {
         throw std::invalid_argument("gr_norm: null pointer");
@@ -842,12 +894,307 @@ void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
         (inject != nullptr && (!aligned16(inject) || !aligned16(inj)))) {
         throw std::invalid_argument("gr_norm: pointers must be 16-byte aligned");
     }
+    if (split) {
+        if (inject != nullptr) throw std::invalid_argument("gr_norm: split writes no inj");
+        CUDA_CHECK(pdl_launch(gr_norm_split_kernel, dim3(unsigned(tokens) * kStreams), dim3(kThreads),
+                              0, stream, X, hc_norm, Xn));
+        return;
+    }
+    if (pdl) {
+        if (inject != nullptr) {
+            CUDA_CHECK(pdl_launch(gr_norm_kernel<true>, dim3(unsigned(tokens)), dim3(kThreads), 0,
+                                  stream, X, hc_norm, inject, Xn, inj));
+        } else {
+            CUDA_CHECK(pdl_launch(gr_norm_kernel<false>, dim3(unsigned(tokens)), dim3(kThreads), 0,
+                                  stream, X, hc_norm, static_cast<const __nv_bfloat16*>(nullptr),
+                                  Xn, static_cast<float*>(nullptr)));
+        }
+        return;
+    }
     if (inject != nullptr) {
         gr_norm_kernel<true><<<tokens, kThreads, 0, stream>>>(X, hc_norm, inject, Xn, inj);
     } else {
         gr_norm_kernel<false><<<tokens, kThreads, 0, stream>>>(X, hc_norm, nullptr, Xn, nullptr);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// ------------------------------------------------------------------ batched GR down, K-split MMA
+namespace {
+
+constexpr int kKsSlices   = 16;                    // K slices of 512 (4 per stream)
+constexpr int kKsRowTile  = 16;                    // m16n8k16 rows per CTA
+constexpr int kKsRowTiles = kDownRows / kKsRowTile;
+constexpr int kKsWarps    = 4;                     // 128 K per warp
+constexpr int kKsSliceK   = kWidth / kKsSlices;    // 512
+constexpr int kKsWarpK    = kKsSliceK / kKsWarps;  // 128
+constexpr std::size_t kKsCounterBytes = 256;
+static_assert(kKsRowTiles * sizeof(unsigned) <= kKsCounterBytes);
+static_assert(kKsWarpK == 128, "a lane quad holds one row's 128 codes in two 64-byte halves");
+
+__device__ __forceinline__ uint4 load_u4_cg(const std::uint8_t* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ std::uint32_t e4m3x2_to_bf16x2(std::uint32_t bits16) {
+    __nv_fp8x2_e4m3 fp;
+    fp.__x = static_cast<__nv_fp8x2_storage_t>(bits16);
+    const float2 f = static_cast<float2>(fp);  // exact
+    return pack_bf16x2(f.x, f.y);              // exact (E4M3 fits BF16)
+}
+
+// One element inj[t][r] of gr_norm_kernel<true> from the stored Xn (its BF16 values are the kernel's
+// `rounded` operands). The 128 threads play gr_norm_kernel's 256 (thread j as j and j + 128) with
+// the same FMA chain for row r and the same reduction tree (warp_sum4 / block_sum4 keep each
+// component's tree whatever the other components hold; they are zero here), so inj is
+// bit-identical. The inject row is requested before pdl_wait().
+__device__ __forceinline__ void ks_inject(const __nv_bfloat16* xn, int token, int r,
+                                          const __nv_bfloat16* __restrict__ inject,
+                                          float* __restrict__ inj) {
+    constexpr int kHalf = kKsWarps * 32;
+    static_assert(2 * kHalf == kThreads && 2 * kKsWarps == kWarps);
+    __shared__ float s_warp[kWarps];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const __nv_bfloat16* wr = inject + static_cast<std::int64_t>(r) * kWidth;
+    uint4 w[2][kStreams];
+#pragma unroll
+    for (int half = 0; half < 2; ++half)
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s)
+            w[half][s] = l2::ld_stream<l2::Evict::none>(
+                wr + s * kHidden + (half * kHalf + static_cast<int>(threadIdx.x)) * kVector, 0);
+    pdl_wait();
+    pdl_trigger();
+    const __nv_bfloat16* xt = pdl_coherent(xn) + static_cast<std::int64_t>(token) * kWidth;
+    uint4 xq[2][kStreams];
+#pragma unroll
+    for (int half = 0; half < 2; ++half)
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s)
+            xq[half][s] = *reinterpret_cast<const uint4*>(
+                xt + s * kHidden + (half * kHalf + static_cast<int>(threadIdx.x)) * kVector);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float dot = 0.f;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const std::uint32_t xw[4] = {xq[half][s].x, xq[half][s].y, xq[half][s].z, xq[half][s].w};
+            const std::uint32_t ww[4] = {w[half][s].x, w[half][s].y, w[half][s].z, w[half][s].w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xf = bf16x2_bits_to_float2(xw[i]);
+                const float2 wf = bf16x2_bits_to_float2(ww[i]);
+                dot = fmaf(wf.x, xf.x, dot);
+                dot = fmaf(wf.y, xf.y, dot);
+            }
+        }
+        // block_sum4's warp step for virtual warp half * kKsWarps + warp; component r is lane 8r.
+        const float v = warp_sum4(r == 0 ? dot : 0.f, r == 1 ? dot : 0.f, r == 2 ? dot : 0.f,
+                                  r == 3 ? dot : 0.f, lane);
+        if (lane == 8 * r) s_warp[half * kKsWarps + warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) total += s_warp[i];
+        inj[static_cast<std::int64_t>(token) * kStreams + r] = 2.f * sigmoid(total * 0.25f);
+    }
+}
+
+// grid (16 row tiles, inject rows + 16 K slices), 128 threads. Lane quad g (lanes 4g..4g+3) owns
+// rows g and g+8 of the tile; lane q of the quad loads codes [16q, 16q+16) and [64+16q, 64+16q+16)
+// of the warp's 128-code K range and the same 16 K of token g of each token MMA (two 16-byte
+// loads), and feeds them to four MMAs per 64-K block without shuffles. The first inject_rows grid
+// rows (dispatched first) each form inj[t][r] for one (t, r).
+template <int TileTokens>
+__global__ void __launch_bounds__(kKsWarps * 32)
+gr_down_ksplit_kernel(const __nv_bfloat16* xn, int tokens, const std::uint8_t* __restrict__ codes,
+                      const __nv_bfloat16* __restrict__ scales, float* partials,
+                      unsigned* counters, __nv_bfloat16* r, const __nv_bfloat16* __restrict__ inject,
+                      float* __restrict__ inj, int inject_rows) {
+    constexpr int kTokenMmas = TileTokens / 8;
+    __shared__ float red[kKsWarps - 1][kTokenMmas][32][4];
+    __shared__ int s_last;
+
+    if (static_cast<int>(blockIdx.y) < inject_rows) {
+        const int item = static_cast<int>(blockIdx.y) * kKsRowTiles + static_cast<int>(blockIdx.x);
+        if (item < tokens * kStreams) ks_inject(xn, item / kStreams, item % kStreams, inject, inj);
+        return;
+    }
+
+    const int tile  = static_cast<int>(blockIdx.x);
+    const int slice = static_cast<int>(blockIdx.y) - inject_rows;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int gid   = lane >> 2;
+    const int lid   = lane & 3;
+    const int row0  = tile * kKsRowTile + gid;
+    const int k_base = slice * kKsSliceK + warp * kKsWarpK;
+
+    // Weights are immutable: in flight before pdl_wait().
+    const std::uint8_t* c0 = codes + static_cast<std::int64_t>(row0) * kWidth + k_base;
+    const std::uint8_t* c1 = c0 + static_cast<std::int64_t>(8) * kWidth;
+    const uint4 w0a = load_u4_cg(c0 + lid * 16), w0b = load_u4_cg(c0 + 64 + lid * 16);
+    const uint4 w1a = load_u4_cg(c1 + lid * 16), w1b = load_u4_cg(c1 + 64 + lid * 16);
+    pdl_wait();
+    pdl_trigger();
+    const __nv_bfloat16* x = pdl_coherent(xn);
+
+    float acc[kTokenMmas][4];
+#pragma unroll
+    for (int tm = 0; tm < kTokenMmas; ++tm) acc[tm][0] = acc[tm][1] = acc[tm][2] = acc[tm][3] = 0.f;
+
+    // A fragments, both 64-K blocks: MMA m of block b takes K 4m..4m+3 of the lane's 16 codes, as
+    // the m16n8k16 k pairs (2t, 2t+1) and (2t+8, 2t+9) (the same K permutation for the tokens).
+    std::uint32_t a[2][4][4];
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const uint4& v0 = b == 0 ? w0a : w0b;
+        const uint4& v1 = b == 0 ? w1a : w1b;
+        const std::uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w};
+        const std::uint32_t r1[4] = {v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            a[b][m][0] = e4m3x2_to_bf16x2(r0[m] & 0xffffu);
+            a[b][m][1] = e4m3x2_to_bf16x2(r1[m] & 0xffffu);
+            a[b][m][2] = e4m3x2_to_bf16x2(r0[m] >> 16);
+            a[b][m][3] = e4m3x2_to_bf16x2(r1[m] >> 16);
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        // Token gid of each token MMA: 16 K (32 bytes) at the lane's code offset, every load in
+        // flight before the MMAs.
+        uint4 xv[kTokenMmas][2];
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            const int tok = tm * 8 + gid;
+            xv[tm][0] = xv[tm][1] = make_uint4(0u, 0u, 0u, 0u);
+            if (tok < tokens) {
+                const __nv_bfloat16* xp =
+                    x + static_cast<std::int64_t>(tok) * kWidth + k_base + 64 * b + 16 * lid;
+                xv[tm][0] = *reinterpret_cast<const uint4*>(xp);
+                xv[tm][1] = *reinterpret_cast<const uint4*>(xp + 8);
+            }
+        }
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            if (tm * 8 >= tokens) break;  // warp-uniform
+            const std::uint32_t xw[8] = {xv[tm][0].x, xv[tm][0].y, xv[tm][0].z, xv[tm][0].w,
+                                         xv[tm][1].x, xv[tm][1].y, xv[tm][1].z, xv[tm][1].w};
+#pragma unroll
+            for (int m = 0; m < 4; ++m)
+                mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], a[b][m][0], a[b][m][1],
+                         a[b][m][2], a[b][m][3], xw[2 * m], xw[2 * m + 1]);
+        }
+    }
+
+    if (warp > 0) {
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) red[warp - 1][tm][lane][i] = acc[tm][i];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float* dst = partials + static_cast<std::int64_t>(slice) * tokens * kRLd;
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                v[i] = ((acc[tm][i] + red[0][tm][lane][i]) + red[1][tm][lane][i]) + red[2][tm][lane][i];
+            const int t0 = tm * 8 + 2 * lid;  // C fragment: rows gid / gid + 8, tokens t0 / t0 + 1
+            if (t0 < tokens) {
+                __stcg(dst + static_cast<std::int64_t>(t0) * kRLd + row0, v[0]);
+                __stcg(dst + static_cast<std::int64_t>(t0) * kRLd + row0 + 8, v[2]);
+            }
+            if (t0 + 1 < tokens) {
+                __stcg(dst + static_cast<std::int64_t>(t0 + 1) * kRLd + row0, v[1]);
+                __stcg(dst + static_cast<std::int64_t>(t0 + 1) * kRLd + row0 + 8, v[3]);
+            }
+        }
+        __threadfence();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) s_last = atomicAdd(counters + tile, 1u) == kKsSlices - 1;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    // Last CTA of the row tile: sum the 16 slice partials in slice order, scale, silu(v / 4). The
+    // element loop is unrolled to the tile's width so every partial load is in flight at once.
+    constexpr int kElemsPerThread = kKsRowTile * TileTokens / (kKsWarps * 32);
+    static_assert(kKsRowTile * TileTokens % (kKsWarps * 32) == 0);
+    const float* part[kElemsPerThread];
+    float sum[kElemsPerThread];
+#pragma unroll
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
+        const int tok = i / kKsRowTile;
+        part[j] = partials + static_cast<std::int64_t>(tok) * kRLd + tile * kKsRowTile + (i % kKsRowTile);
+        sum[j]  = 0.f;
+    }
+#pragma unroll
+    for (int ks = 0; ks < kKsSlices; ++ks) {
+#pragma unroll
+        for (int j = 0; j < kElemsPerThread; ++j) {
+            const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
+            if (i < kKsRowTile * tokens)
+                sum[j] += __ldcg(part[j] + static_cast<std::int64_t>(ks) * tokens * kRLd);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kElemsPerThread; ++j) {
+        const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
+        if (i >= kKsRowTile * tokens) continue;
+        const int row = tile * kKsRowTile + (i % kKsRowTile);
+        const int tok = i / kKsRowTile;
+        const float v = sum[j] * __bfloat162float(scales[row]);
+        r[static_cast<std::int64_t>(tok) * kRLd + row] = __float2bfloat16_rn(silu(v * 0.25f));
+    }
+    if (threadIdx.x == 0) counters[tile] = 0u;
+}
+
+}  // namespace
+
+std::size_t gr_down_ksplit_workspace_bytes(std::int32_t max_tokens) {
+    return kKsCounterBytes +
+           std::size_t(kKsSlices) * std::size_t(max_tokens) * kRLd * sizeof(float);
+}
+
+void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uint8_t* down_codes,
+                    const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
+                    cudaStream_t stream, const __nv_bfloat16* inject, float* inj) {
+    if (tokens <= 0 || tokens > kGrDownKSplitMaxTokens)
+        throw std::invalid_argument("gr_down_ksplit: tokens must be in [1, 64]");
+    if (Xn == nullptr || down_codes == nullptr || down_scales == nullptr || workspace == nullptr ||
+        r == nullptr || (inject != nullptr && inj == nullptr)) {
+        throw std::invalid_argument("gr_down_ksplit: null pointer");
+    }
+    if (!aligned16(Xn) || !aligned16(down_codes) || !aligned16(workspace) ||
+        (inject != nullptr && (!aligned16(inject) || !aligned16(inj)))) {
+        throw std::invalid_argument("gr_down_ksplit: pointers must be 16-byte aligned");
+    }
+    auto* counters = static_cast<unsigned*>(workspace);
+    auto* partials = reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + kKsCounterBytes);
+    const int inject_rows =
+        inject != nullptr ? (tokens * kStreams + kKsRowTiles - 1) / kKsRowTiles : 0;
+    const dim3 grid(kKsRowTiles, unsigned(kKsSlices + inject_rows));
+    if (tokens <= 32) {
+        CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<32>, grid, dim3(kKsWarps * 32), 0, stream, Xn,
+                              int(tokens), down_codes, down_scales, partials, counters, r, inject,
+                              inj, inject_rows));
+    } else {
+        CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<64>, grid, dim3(kKsWarps * 32), 0, stream, Xn,
+                              int(tokens), down_codes, down_scales, partials, counters, r, inject,
+                              inj, inject_rows));
+    }
 }
 
 namespace {

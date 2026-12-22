@@ -61,5 +61,14 @@ const Fp8ShapeEntry kFp8N2048K4096{
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Block64>,
     256,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>};
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>,
+    // Batched steps: 128 row tiles leave this one-wave K-split latency-bound (16 groups of K in
+    // sequence per CTA); 2-CTA clusters halve each CTA's K walk. In-model (CUPTI) at 16 / 32 rows:
+    // 9.4-10.0 / 20.7-21.6 us vs 11.1 / 23.3-23.9 us unclustered. 33..64 rows: Tile32K128 GEMM.
+    launch_fp8_a16_batched<
+        launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>,
+        launch_fp8_ksplit<Geometry, kKind, 16, Fp8A16KSplitBatched<8, 16, 2, 2>>,
+        launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<4, 32, 2, 2>>,
+        launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<4, 32, 2, 2>>,
+        launch_fp8_a16_gemm_pdl<Geometry, kKind, Fp8A16GemmTile32x16K128>>};
 } // namespace qwengine::kernels::detail

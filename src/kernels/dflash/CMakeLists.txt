@@ -2,6 +2,7 @@
 # context KV ring materialization, top-16 extraction, and lazy candidate selector).
 add_library(qwengine_kernels_dflash STATIC
   dflash.cu
+  dflash_fp8.cu
   dmtp.cu
 )
 qwengine_cuda_target(qwengine_kernels_dflash)

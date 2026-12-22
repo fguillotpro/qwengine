@@ -120,6 +120,63 @@ void test_reasoning_effort_and_cli() {
             threw_gt = true;
         }
         require(threw_gt, "--max-active > --slots rejected");
+
+        // --max-batch: [1,8], at most --max-active.
+        EngineOptions mb_opts = ma_opts;
+        const char* mb_argv[] = {"--max-batch", "4"};
+        int m = 0;
+        while (m < 2) {
+            std::string_view arg = mb_argv[m++];
+            auto val = [&](const char*) { return mb_argv[m++]; };
+            require(serve::parse_engine_flag(arg, val, mb_opts), "parse --max-batch");
+        }
+        serve::validate_engine_options(mb_opts);
+        require(mb_opts.max_batch == 4 && EngineOptions{}.max_batch == 1, "parsed max_batch=4");
+        const auto rejects = [](EngineOptions o) {
+            try {
+                serve::validate_engine_options(o);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        EngineOptions bad_mb = mb_opts;
+        bad_mb.max_active    = 2;
+        require(rejects(bad_mb), "--max-batch > --max-active rejected");
+        bad_mb               = mb_opts;
+        bad_mb.max_batch     = 9;
+        require(rejects(bad_mb), "--max-batch > 8 rejected");
+        bool threw_parse = false;
+        try {
+            const char* v = "0";
+            serve::parse_engine_flag("--max-batch", [&](const char*) { return v; }, bad_mb);
+        } catch (const std::invalid_argument&) {
+            threw_parse = true;
+        }
+        require(threw_parse, "--max-batch 0 rejected");
+
+        // --prefill-share (0.05..1) and --prefill-burst-ms.
+        EngineOptions ps_opts;
+        require(ps_opts.prefill_share == 1.0F && ps_opts.prefill_burst_ms == 500,
+                "prefill share defaults 1 (off) / 500 ms");
+        const char* ps_argv[] = {"--prefill-share", "0.25", "--prefill-burst-ms", "0"};
+        int q = 0;
+        while (q < 4) {
+            std::string_view arg = ps_argv[q++];
+            auto val = [&](const char*) { return ps_argv[q++]; };
+            require(serve::parse_engine_flag(arg, val, ps_opts), "parse --prefill-share/-burst-ms");
+        }
+        require(ps_opts.prefill_share == 0.25F && ps_opts.prefill_burst_ms == 0,
+                "parsed prefill_share=0.25 prefill_burst_ms=0");
+        for (const char* bad : {"0", "1.5"}) {
+            bool threw = false;
+            try {
+                serve::parse_engine_flag("--prefill-share", [&](const char*) { return bad; }, ps_opts);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            require(threw, "--prefill-share out of range rejected");
+        }
     }
 
     // --branches N accepts [0,256] and rejects 257.

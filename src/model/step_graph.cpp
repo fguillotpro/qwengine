@@ -149,6 +149,42 @@ void StepRunner::set_sampling(const k::SamplingConfig& config) {
     CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
+const k::SamplingConfig* StepRunner::sampling_config(int32_t slot) const {
+    const auto& ss = step_slots_.at(static_cast<std::size_t>(slot));
+    return reinterpret_cast<const k::SamplingConfig*>(static_cast<const unsigned char*>(ss.dev.p) +
+                                                      dev_layout().config);
+}
+
+bool StepRunner::raw_greedy(int32_t slot) const {
+    if (slot == active_slot_) return raw_greedy_;
+    return step_slots_.at(static_cast<std::size_t>(slot)).raw_greedy;
+}
+
+k::DraftDistribution* StepRunner::next_draft_dists(int32_t slot) const {
+    const auto& ss = step_slots_.at(static_cast<std::size_t>(slot));
+    auto* d = reinterpret_cast<StepDraftDists*>(static_cast<unsigned char*>(ss.dev.p) +
+                                                dev_layout().dists);
+    return d->next;
+}
+
+std::span<const int32_t> StepRunner::last_drafts(int32_t slot) const {
+    if (slot == active_slot_) return {last_mtp_.data(), std::size_t(last_mtp_count_)};
+    const auto& ss = step_slots_.at(static_cast<std::size_t>(slot));
+    return {ss.last_mtp.data(), std::size_t(ss.last_mtp_count)};
+}
+
+void StepRunner::set_last_drafts(int32_t slot, std::span<const int32_t> drafts) {
+    if (drafts.size() > std::size_t(kStepMaxTokens)) {
+        throw std::invalid_argument("StepRunner::set_last_drafts: too many drafts");
+    }
+    auto& cnt = slot == active_slot_ ? last_mtp_count_
+                                     : step_slots_.at(static_cast<std::size_t>(slot)).last_mtp_count;
+    auto& arr = slot == active_slot_ ? last_mtp_ : step_slots_.at(static_cast<std::size_t>(slot)).last_mtp;
+    arr.fill(0);
+    std::copy(drafts.begin(), drafts.end(), arr.begin());
+    cnt = int32_t(drafts.size());
+}
+
 void StepRunner::reset_graphs() {
     for (auto& ss : step_slots_) {
         for (auto& bank : ss.graphs) {

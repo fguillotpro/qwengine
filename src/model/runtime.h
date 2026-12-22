@@ -109,6 +109,13 @@ public:
     // (multiple of 4096, clamped to [4096, model_max_positions]). Requires the CUDA device to be
     // selected already.
     static int32_t resolve_auto_context(const RuntimeOptions& options, int32_t model_max_positions);
+    // Sequence-slot state VRAM to budget: one slot grown to the full context (a lone request's
+    // solo context) plus every other slot's initial VMM mapping, since VRAM admission keeps the
+    // slots' concurrent growth within what is free; every slot at full size without VMM.
+    static std::uint64_t slots_state_budget(const StateOptions& state, int32_t slots);
+    // Graph memory beyond slot 0's: the other slots' decode graphs and step buffers and the
+    // batched verify graphs (0 with one slot).
+    static std::uint64_t extra_slot_graph_bytes(int32_t slots);
 
     explicit ModelRuntime(const RuntimeOptions& options);
     ~ModelRuntime();
@@ -154,10 +161,22 @@ public:
 
     // New sequence: zero all state, position 0, n-gram history at sequence start.
     void reset_sequence();
+    // Whether the drafter's K/V ring (DFlash2 / DMTP) holds the last 2048 positions. A prefill
+    // skips ring writes below the window before its sequence's end, so a prefill stopped early
+    // (cancelled) leaves a hole; such a state must not be parked for reuse.
+    [[nodiscard]] bool drafter_ring_complete() const noexcept;
     [[nodiscard]] int32_t slot_count() const noexcept { return static_cast<int32_t>(slots_.size()); }
     [[nodiscard]] int32_t active_slot() const noexcept { return active_slot_; }
     void bind_slot(int32_t slot);
+    // Slot `slot`'s state (the bound slot's is state()); its address never changes.
+    [[nodiscard]] ModelState& slot_state(int32_t slot) {
+        return *slots_.at(static_cast<std::size_t>(slot)).state;
+    }
     [[nodiscard]] int32_t position() const noexcept { return position_; }
+    // Slot `slot`'s sequence position (the bound slot's is position()).
+    [[nodiscard]] int32_t slot_position(int32_t slot) const {
+        return slot == active_slot_ ? position_ : slots_.at(static_cast<std::size_t>(slot)).position;
+    }
     [[nodiscard]] int32_t rope_delta() const noexcept { return rope_delta_; }
     void set_rope_delta(int32_t delta) noexcept { rope_delta_ = delta; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
@@ -165,6 +184,11 @@ public:
     // Encodes all images whose token spans intersect [min_token_pos, inf) into a reusable GPU buffer.
     EncodedVisionBatch encode_vision(std::span<const VisionImageInput> images,
                                      int32_t min_token_pos = 0);
+    // Device bytes encode_vision(images) in slot `slot` may allocate beyond what is held now (the
+    // slot's embedding buffer, encoder scratch and cache growth at their peak), counting every
+    // image (patch pointers are not read). VRAM admission budgets them.
+    [[nodiscard]] std::size_t vision_growth_bytes(std::span<const VisionImageInput> images,
+                                                  int32_t slot) const;
 
     // Eager prefill of `tokens` at the current position (chunks of prefill_chunk). When MTP is
     // enabled, the MTP layer runs over every prompt position whose next token is known.
@@ -173,8 +197,19 @@ public:
                  const VisionPrefillInput* vision  = nullptr);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
 
-    // Next nonzero step sequence number (used by draft RNG).
+    // Next nonzero step sequence number of the bound slot (used by draft RNG). Each slot counts
+    // its own steps, so a sequence's draft draws do not depend on what other slots ran; with one
+    // slot this is 2.1's single counter. The value is domain-separated by the slot's draft stream
+    // (default: the slot index; stream 0 returns the plain counter, as 2.1), so two slots whose
+    // requests share a seed and positions never draw the same draft uniforms.
     uint32_t next_seq();
+    // Sets the bound slot's draft stream (< 32). Tools that replay one sequence in two slots
+    // (qwengine-batch-check's reference slots) give both the same stream.
+    void set_draft_stream(uint32_t stream);
+    // Serial multi-slot serving (one request at a time): one step counter shared by every slot
+    // and no stream separation, so a request draws 2.1's draft uniforms whichever slot it lands
+    // on. Call before the first request.
+    void set_shared_draft_seq(bool shared) noexcept { shared_seq_ = shared; }
 
     // Advance position/history after tokens were committed by a decode/verify step.
     void commit(std::span<const int32_t> tokens);
@@ -183,6 +218,12 @@ public:
     void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
     void note_dflash_tokens(std::span<const int32_t> tokens);
     void sync_dflash_supplement(cudaStream_t s);
+    // The bound slot's supplement as sync_dflash_supplement would upload it (empty when the
+    // drafter has no short draft vocabulary, whose kernels then never read it).
+    [[nodiscard]] std::span<const int32_t> dflash_supplement() const noexcept {
+        if (dflash_in_draft_vocab_.empty()) return {};
+        return {dflash_supp_ids_.data(), std::size_t(dflash_supp_count_)};
+    }
 
     // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
     [[nodiscard]] std::size_t snapshot_bytes() const;
@@ -198,8 +239,10 @@ public:
     void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
 
     // Full branch snapshots (non-position state + active [0..position) QSA KV & indexer planes).
+    // With `spill` (the bound slot's KV spill, covering `position`), positions it holds are copied
+    // from it instead of the device, where they are no longer mapped.
     [[nodiscard]] std::size_t full_snapshot_bytes(int32_t position) const;
-    void snapshot_full_to(void* host, int32_t position) const;
+    void snapshot_full_to(void* host, int32_t position, const KvSpill* spill = nullptr) const;
     void restore_full_from(const void* host, int32_t position, const io::NgramHistory& history);
     // Restores an earlier checkpoint `target_position <= full_position` using the position-addressed
     // KV/indexer prefix stored inside `full_host` together with `fixed_host` (snapshot_bytes at
@@ -237,6 +280,9 @@ private:
         std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids{};
         int32_t dflash_supp_count     = 0;
         int32_t dflash_supp_write_pos = 0;
+        uint32_t seq                  = 0;
+        uint32_t draft_stream         = 0;
+        int32_t swa_gap_end           = 0;
     };
     std::vector<SequenceSlot> slots_;
     int32_t active_slot_ = 0;
@@ -253,6 +299,11 @@ private:
     int32_t rope_delta_ = 0;
     int32_t last_rows_  = 0;
     uint32_t seq_       = 0;
+    uint32_t draft_stream_ = 0;
+    bool shared_seq_       = false;  // set_shared_draft_seq
+    // End of the last prefill chunk that skipped the drafter ring writes (0 = none since the
+    // sequence started or was restored).
+    int32_t swa_gap_end_ = 0;
 
     // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
     std::vector<uint8_t> dflash_in_draft_vocab_;

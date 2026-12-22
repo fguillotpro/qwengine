@@ -3,6 +3,7 @@
 // Small device-side glue for decode/verify steps: round transition after acceptance, selection of
 // the accepted column's MTP state, and single-token step bookkeeping.
 #include "core/model_dims.h"
+#include "kernels/common/batch.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 
@@ -63,6 +64,105 @@ struct alignas(16) StepDraftDists {
   kernels::DraftDistribution bridge[kStepMaxTokens];
   kernels::DraftDistribution next[kStepMaxTokens];
 };
+
+// ---------------------------------------------------------------------------------------------
+// Batched decode step (model::BatchRunner, W = 1): row b is sequence b's anchor.
+inline constexpr int32_t kBatchMaxRows = dims::kMaxStepTokens;
+
+// Device-resident inputs of one batched decode step, refreshed from device-mapped host memory at
+// the start of the step like StepInDev.
+struct alignas(16) BatchStepInDev {
+  kernels::BatchSeq seqs[kBatchMaxRows];
+  int32_t tokens[kBatchMaxRows];          // anchors
+  int32_t positions[kBatchMaxRows];       // seqs[b].position: row positions and RNG positions
+  int32_t ple_history[kBatchMaxRows][2];  // {prev1, prev2} per row (VRAM-resident PLE)
+  const kernels::SamplingConfig* configs[kBatchMaxRows];  // the row's slot config and counts
+  int32_t greedy[kBatchMaxRows];          // 1: raw greedy row (step_batch_greedy), 0: sample()
+  int32_t B;
+  uint32_t ple_seq;                       // async host PLE ready sequence (waited before Layer 1)
+  int32_t reserved[2];
+};
+static_assert(sizeof(BatchStepInDev) % 16 == 0);
+
+struct alignas(16) BatchStepOutDev {
+  int32_t tokens[kBatchMaxRows];  // sampled token of each row
+};
+static_assert(sizeof(BatchStepOutDev) % 16 == 0);
+
+struct alignas(16) BatchStepScratch {
+  unsigned long long argmax_key[kBatchMaxRows];  // reset to 0 by the last CTA of each row
+  int32_t argmax_done[kBatchMaxRows];
+};
+
+// Raw-greedy rows of a batched decode step: for every b < B with in->greedy[b],
+// out->tokens[b] = argmax of logits row b (lower id wins ties) and configs[b]->token_counts of it
+// += 1, exactly as step_greedy_decode_1 picks and counts a single row. Other rows are untouched.
+// `scratch` must start zeroed; every launch leaves it zeroed.
+void step_batch_greedy(const float* logits, int32_t vocab, int32_t B, const BatchStepInDev* in,
+                       BatchStepOutDev* out, BatchStepScratch* scratch, cudaStream_t s);
+
+// ---------------------------------------------------------------------------------------------
+// Batched verify step (model::BatchRunner::verify, B sequences x W rows). Entry b's rows are
+// b*W .. b*W+W-1: its anchor, its live drafts, then padding (the anchor repeated at the last live
+// position; never committed). Entry b's results land in StepOutDev out[b] exactly where a 2.1
+// StepRunner step of that sequence leaves them.
+inline constexpr int32_t kBatchMaxVerifyRows = 64;
+
+struct alignas(16) BatchVerifyInDev {
+  kernels::BatchSeq seqs[kBatchMaxRows];
+  int32_t tokens[kBatchMaxVerifyRows];          // row b*W + j
+  int32_t positions[kBatchMaxVerifyRows];       // row positions (padding repeats the last live)
+  int32_t ple_history[kBatchMaxRows][2];        // {prev1, prev2} before entry b's anchor
+  int32_t drafts[kBatchMaxRows][kStepMaxTokens];  // entry b's live drafts d1..dk
+  int32_t k[kBatchMaxRows];                     // live drafts of entry b (<= W - 1)
+  int32_t length[kBatchMaxRows];                // committed length (RNG position base)
+  uint32_t draft_seq[kBatchMaxRows];            // exchange sequence number of entry b's slot
+  int32_t draft_kind[kBatchMaxRows];            // 1: drafts are the slot's last DFlash2 drafts
+  int32_t greedy[kBatchMaxRows];                // 1: raw greedy entry (argmax verify)
+  const kernels::SamplingConfig* configs[kBatchMaxRows];  // the slot's config and counts
+  kernels::DraftDistribution* dists[kBatchMaxRows];       // the slot's StepDraftDists::next
+  int32_t B;
+  int32_t W;
+  uint32_t ple_seq;                             // async host PLE ready sequence
+  int32_t reserved;
+};
+static_assert(sizeof(BatchVerifyInDev) % 16 == 0);
+
+struct alignas(16) BatchVerifyOutDev {
+  StepOutDev out[kBatchMaxRows];
+};
+static_assert(sizeof(BatchVerifyOutDev) % 16 == 0);
+static_assert(sizeof(StepOutDev) % sizeof(int32_t) == 0);
+inline constexpr int32_t kStepOutStride = int32_t(sizeof(StepOutDev) / sizeof(int32_t));
+
+struct alignas(16) BatchVerifyScratch {
+  unsigned long long argmax_key[kBatchMaxVerifyRows];  // reset to 0 by the last CTA of each row
+  int32_t argmax_done[kBatchMaxVerifyRows];
+  int32_t accept_done[kBatchMaxRows];
+  int32_t reserved[kBatchMaxRows];
+};
+
+// Raw-greedy entries of a batched verify (in->greedy[b]): entry b's live columns 0..k_b of the
+// logits (rows b*W + j) are reduced to their argmax and the drafts are accepted exactly as
+// step_greedy_verify_accept / step_greedy_decode_1 accept them (target, licensed, count, accepted,
+// anchor, length = in.length + produced, token counts). Other entries are untouched. `scratch`
+// must start zeroed; every launch leaves it zeroed.
+void step_batch_greedy_verify(const float* logits, int32_t vocab, int32_t B, int32_t W,
+                              const BatchVerifyInDev* in, BatchVerifyOutDev* out,
+                              BatchVerifyScratch* scratch, cudaStream_t s);
+
+// cfg_out[b] = *in->configs[b] for b < B (per-entry config copies at stable addresses, for
+// kernels whose config pointer is fixed when a graph is captured).
+void step_batch_gather_configs(const BatchVerifyInDev* in, int32_t B,
+                               kernels::SamplingConfig* cfg_out, cudaStream_t s);
+
+// in->dists[b][0..slots) = src[b * slots .. b * slots + slots) for b < B.
+void step_batch_scatter_dists(const kernels::DraftDistribution* src, int32_t slots,
+                              const BatchVerifyInDev* in, int32_t B, cudaStream_t s);
+
+// step_draft_confidence for entry b: dists[b * slots ..) against out->out[b].mtp_drafts.
+void step_batch_draft_confidence(const kernels::DraftDistribution* dists, int32_t slots,
+                                 BatchVerifyOutDev* out, int32_t B, cudaStream_t s);
 
 // dst <- src, `bytes` a multiple of 16: step inputs/outputs between device memory and
 // device-mapped host memory. A kernel moves them, not a memcpy: copy engines serve the expert-swap

@@ -68,6 +68,17 @@ __device__ __forceinline__ int pdl_load_settled(const int* p) {
     return v;
 }
 
+// pdl_load_settled for a pointer and for a float.
+template <class T>
+__device__ __forceinline__ T* pdl_load_settled_ptr(T* const* p) {
+    unsigned long long v;
+    asm volatile("ld.relaxed.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p));
+    return reinterpret_cast<T*>(v);
+}
+__device__ __forceinline__ float pdl_load_settled_f32(const float* p) {
+    return __int_as_float(pdl_load_settled(reinterpret_cast<const int*>(p)));
+}
+
 // Launches `kernel` as a programmatic dependent of the preceding kernel in `stream` on sm_90+,
 // or as a standard serialized kernel launch on pre-Hopper GPUs (Ampere / Ada).
 template <class... Params, class... Args>

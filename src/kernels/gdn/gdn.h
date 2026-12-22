@@ -34,6 +34,8 @@
 // Prefill paths (eager; host scalars are read at launch): gdn_conv_prefill and gdn_prefill
 // (chunked for the leading T - T%64 tokens, chunk 64, then a recurrent tail; any T >= 1).
 
+#include "kernels/common/batch.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -209,5 +211,63 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
 // w F32 [128] (plain weight); out BF16 [T][6144] (may not alias core).
 void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
                   const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream);
+
+// ---------------------------------------------------------------------------------------------
+// Batched (multi-sequence) decode/verify; see kernels/common/batch.h. B sequences x W rows
+// (1 <= W <= kMaxBatchWidth), row r = b*W + j; qkvz, ab, g, beta, conv_out and core use the row
+// layout of the single-sequence calls with T = B*W. Each slot keeps its own state pool, records
+// and step control (its ModelState's, one image each); `views` is the table for one loop pass,
+// indexed by BatchSeq::slot. Every active sequence gets exactly the result of the corresponding
+// single-sequence call (batch = 1, tokens = W) on its own pool/records/control, including the
+// deferred fold of pending verify columns. Padding entries (valid == 0) touch no state and get
+// zero core rows.
+
+struct alignas(16) GdnSlotView {
+    float* recurrent           = nullptr;  // GdnStatePool::recurrent of the slot (pass)
+    __nv_bfloat16* conv        = nullptr;  // GdnStatePool::conv
+    __nv_bfloat16* rec_conv    = nullptr;  // GdnRecords::conv
+    __nv_bfloat16* rec_key     = nullptr;  // GdnRecords::key
+    __nv_bfloat16* rec_value   = nullptr;  // GdnRecords::value
+    float* rec_gate            = nullptr;  // GdnRecords::gate
+    GdnPendingFold* pending    = nullptr;  // GdnRecords::pending (indexed by control->source_slot)
+    const GdnStepControl* control = nullptr;  // the slot's step control (ModelState: slot 0 -> 0)
+};
+static_assert(sizeof(GdnSlotView) == 64);
+
+// gdn_conv_decode (W = 1) per sequence, with the deferred fold of pending conv columns.
+void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnSlotView* views, std::int32_t layer, const BatchSeq* seqs,
+                             std::int32_t B, __nv_bfloat16* conv_out, cudaStream_t stream);
+
+// gdn_conv_record per sequence (W columns each).
+void gdn_conv_record_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnSlotView* views, std::int32_t layer, const BatchSeq* seqs,
+                             std::int32_t B, std::int32_t W, __nv_bfloat16* conv_out,
+                             cudaStream_t stream);
+
+// gdn_recurrent_decode (W = 1, records attached) per sequence. Either g/beta or fused_gate.
+void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g,
+                                  const float* beta, const GdnSlotView* views, std::int32_t layer,
+                                  const BatchSeq* seqs, std::int32_t B, __nv_bfloat16* core,
+                                  cudaStream_t stream, const GdnFusedGate* fused_gate = nullptr);
+
+// gdn_recurrent_record per sequence (W columns each). Either g/beta or fused_gate.
+void gdn_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g,
+                                  const float* beta, const GdnSlotView* views, std::int32_t layer,
+                                  const BatchSeq* seqs, std::int32_t B, std::int32_t W,
+                                  __nv_bfloat16* core, cudaStream_t stream,
+                                  const GdnFusedGate* fused_gate = nullptr);
+
+// After a verify step (per pass): every active sequence's pending fold becomes
+// {commit[b * commit_stride] clamped to [0, 8], bank its records were just written to}, exactly as
+// the single-sequence step's record_gdn_pending does with licensed_count.
+void gdn_pending_record_batched(const GdnSlotView* views, const BatchSeq* seqs, std::int32_t B,
+                                const std::int32_t* commit, std::int32_t commit_stride,
+                                cudaStream_t stream);
+
+// After a decode step (per pass): clears every active sequence's pending fold (the decode kernels
+// folded it in place), as the single-sequence step's clear_gdn_pending does.
+void gdn_pending_clear_batched(const GdnSlotView* views, const BatchSeq* seqs, std::int32_t B,
+                               cudaStream_t stream);
 
 } // namespace qwengine::kernels

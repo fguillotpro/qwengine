@@ -229,6 +229,7 @@ struct ModelState::VmmBacking {
   CUmemAccessDesc access{};
   std::vector<std::uint8_t> chunk_mapped;
   std::vector<Mapping> mappings;
+  std::size_t initial_mappings = 0;  // mappings made at creation (never released)
   std::size_t mapped_bytes = 0;
 
   ~VmmBacking() {
@@ -342,7 +343,46 @@ struct ModelState::VmmBacking {
       if (nb > 0) mark_byte_range(want, b->gran, r.offset, r.offset + nb);
     }
     b->commit_chunks(want, /*zero_mapped=*/true, "ModelState VMM init");
+    b->initial_mappings = b->mappings.size();
     return b;
+  }
+
+  // Bytes ensure_position_tokens(pos_regions, page_tokens) would map.
+  std::size_t unmapped_bytes(const std::vector<PositionRegion>& pos_regions,
+                             std::size_t page_tokens) const {
+    std::vector<std::uint8_t> want(chunk_mapped.size(), 0);
+    std::size_t chunks = 0;
+    for (const PositionRegion& r : pos_regions) {
+      const std::size_t nb = std::min(r.bytes, page_tokens * r.bytes_per_token);
+      if (nb == 0) continue;
+      const std::size_t c0 = r.offset / gran;
+      const std::size_t c1 = std::min((r.offset + nb + gran - 1) / gran, chunk_mapped.size());
+      for (std::size_t c = c0; c < c1; ++c) {
+        if (!chunk_mapped[c] && !want[c]) {
+          want[c] = 1;
+          ++chunks;
+        }
+      }
+    }
+    return chunks * gran;
+  }
+
+  // Unmaps and releases every mapping made after creation; returns the bytes released.
+  std::size_t release_grown() {
+    const VmmApi& api = VmmApi::get();
+    std::size_t freed = 0;
+    for (std::size_t i = initial_mappings; i < mappings.size(); ++i) {
+      const Mapping& m = mappings[i];
+      (void)api.mem_unmap(m.ptr, m.bytes);
+      (void)api.mem_release(m.handle);
+      const std::size_t c0 = std::size_t(m.ptr - va_base) / gran;
+      const std::size_t c1 = std::min(c0 + m.bytes / gran, chunk_mapped.size());
+      for (std::size_t c = c0; c < c1; ++c) chunk_mapped[c] = 0;
+      freed += m.bytes;
+    }
+    mappings.resize(initial_mappings);
+    mapped_bytes -= freed;
+    return freed;
   }
 
   void ensure_position_tokens(const std::vector<PositionRegion>& pos_regions,
@@ -408,6 +448,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   if (memory) {
     base_ = static_cast<unsigned char*>(memory);
     mapped_tokens_ = capacity_;
+    initial_tokens_ = capacity_;
     mapped_bytes_ = bytes_;
   } else {
     bool use_vmm = capacity_ > kInitialMappedTokens;
@@ -420,6 +461,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
       if (vmm_) {
         base_ = reinterpret_cast<unsigned char*>(vmm_->va_base);
         mapped_tokens_ = init_tok;
+        initial_tokens_ = init_tok;
         mapped_bytes_ = vmm_->mapped_bytes;
       }
     }
@@ -428,6 +470,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
       buffer_.fill(0);
       base_ = static_cast<unsigned char*>(buffer_.p);
       mapped_tokens_ = capacity_;
+      initial_tokens_ = capacity_;
       mapped_bytes_ = bytes_;
     }
   }
@@ -509,6 +552,72 @@ void ModelState::grow_capacity(int32_t needed_tokens) {
   vmm_->ensure_position_tokens(pos_regions_, page_tok);
   mapped_tokens_ = target;
   mapped_bytes_ = vmm_->mapped_bytes;
+}
+
+std::size_t ModelState::growth_bytes(int32_t needed_tokens) const {
+  if (!vmm_ || needed_tokens <= mapped_tokens_) return 0;
+  const int32_t need = std::min(capacity_, needed_tokens);
+  const int32_t target =
+      std::min(capacity_, ((need + kGrowStepTokens - 1) / kGrowStepTokens) * kGrowStepTokens);
+  return vmm_->unmapped_bytes(pos_regions_, std::size_t(round_capacity(target)));
+}
+
+std::size_t ModelState::release_growth() {
+  if (!vmm_ || mapped_tokens_ <= initial_tokens_) return 0;
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const std::size_t freed = vmm_->release_grown();
+  mapped_tokens_ = initial_tokens_;
+  mapped_bytes_  = vmm_->mapped_bytes;
+  return freed;
+}
+
+std::size_t ModelState::spill_bytes(int32_t from, int32_t to) const {
+  std::size_t total = 0;
+  for (const PositionRegion& r : pos_regions_) {
+    const std::size_t lo = r.bytes_below(from);
+    const std::size_t hi = r.bytes_below(to);
+    if (hi > lo) total += hi - lo;
+  }
+  return total;
+}
+
+void ModelState::spill_positions(KvSpill& out, int32_t from, int32_t to) const {
+  to = std::min(to, capacity_);
+  if (from < 0 || from % kernels::kQsaKvPageTokens != 0 || to <= from || to > mapped_tokens_) {
+    throw std::invalid_argument("ModelState::spill_positions: invalid range");
+  }
+  // Built in a temporary: `out` changes only once every copy succeeded.
+  KvSpill tmp;
+  tmp.data.resize(spill_bytes(from, to));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  unsigned char* dst = tmp.data.data();
+  for (const PositionRegion& r : pos_regions_) {
+    const std::size_t lo = r.bytes_below(from);
+    const std::size_t hi = r.bytes_below(to);
+    if (hi <= lo) continue;
+    CUDA_CHECK(cudaMemcpy(dst, base_ + r.offset + lo, hi - lo, cudaMemcpyDeviceToHost));
+    dst += hi - lo;
+  }
+  tmp.from = from;
+  tmp.to = to;
+  out = std::move(tmp);
+}
+
+void ModelState::unspill_positions(const KvSpill& spill, int32_t to) {
+  to = std::min(to, spill.to);
+  if (to <= spill.from || spill.empty()) return;
+  ensure_capacity(to);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const unsigned char* src = spill.data.data();
+  for (const PositionRegion& r : pos_regions_) {
+    const std::size_t lo = r.bytes_below(spill.from);
+    const std::size_t hi = r.bytes_below(to);
+    const std::size_t end = r.bytes_below(spill.to);
+    if (hi > lo) CUDA_CHECK(cudaMemcpy(base_ + r.offset + lo, src, hi - lo, cudaMemcpyHostToDevice));
+    if (end > lo) src += end - lo;
+  }
+  // Pageable host-to-device copies may return before the DMA finishes.
+  CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 void ModelState::reset(cudaStream_t stream) {

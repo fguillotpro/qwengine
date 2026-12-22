@@ -46,6 +46,20 @@ class StepRunner {
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
 
+  // Slot `slot`'s device sampling config (seed, penalties and its token counts) as set_sampling
+  // left it, and whether it takes the raw greedy path. BatchRunner samples the slot's rows with
+  // the same config and counts, so the two runners can alternate on one request.
+  [[nodiscard]] const kernels::SamplingConfig* sampling_config(int32_t slot) const;
+  [[nodiscard]] bool raw_greedy(int32_t slot) const;
+
+  // Slot `slot`'s draft distributions (StepDraftDists::next): what its next acceptance reads for
+  // drafts offered as `mtp_drafts`. BatchRunner::verify accepts against and redrafts into them.
+  [[nodiscard]] kernels::DraftDistribution* next_draft_dists(int32_t slot) const;
+  // The drafts next_draft_dists(slot) belongs to (the slot's previous result's mtp_drafts), and
+  // their replacement after a batched round drafted for the slot.
+  [[nodiscard]] std::span<const int32_t> last_drafts(int32_t slot) const;
+  void set_last_drafts(int32_t slot, std::span<const int32_t> drafts);
+
   // After a prefill: logits of the last prefilled row, sample the first generated token, and
   // (MTP) bridge + draft. `length` = committed tokens (= prompt length).
   StepResult first_token(int32_t length);

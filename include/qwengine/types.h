@@ -118,6 +118,15 @@ struct EngineOptions {
     std::uint32_t sequence_slots = 1;
     // Max concurrently active interleaved requests (1 = sequential default; >1 = step time-slicing).
     std::uint32_t max_active     = 1;
+    // Max decode requests per batched target step (1 = no batching; >1 = continuous batching of
+    // the --max-active decode-ready requests, at most 8 rows per step).
+    std::uint32_t max_batch      = 1;
+    // Prefill next to decoding requests (max_active > 1): a prompt's first prefill_burst_ms of
+    // prefill turns run back to back with the decode rounds as before; after that its turns take
+    // at most prefill_share of the GPU time while another request decodes (1 = no limit, the
+    // default; 0.5 keeps decoders at about half speed during a long prefill).
+    float prefill_share             = 1.0F;
+    std::uint32_t prefill_burst_ms  = 500;
     // Optional directory for disk-backed persistent KV prefix cache (empty = disabled).
     std::filesystem::path kv_cache_dir;
     std::uint64_t kv_cache_max_bytes = 8ULL << 30;  // 8 GiB default cap when kv_cache_dir is set
@@ -555,6 +564,13 @@ struct RuntimeStats {
     std::uint64_t lookup_accepted_tokens     = 0;
     double accepted_tokens_per_round_mtp     = 0.0;
     double accepted_tokens_per_round_lookup  = 0.0;
+    // Continuous batching (--max-batch > 1): batched decode steps and the rows they ran.
+    std::uint64_t batched_steps = 0;
+    std::uint64_t batched_rows  = 0;
+    // VRAM admission (several slots): requests that had to wait for VRAM, and releases of a
+    // slot's grown KV (spilled to host RAM, or its prefix cache dropped) to make room.
+    std::uint64_t admission_waits    = 0;
+    std::uint64_t admission_releases = 0;
     // PLE n-gram table lookups served from host RAM/mmap.
     std::uint64_t ple_lookups       = 0;
     std::uint64_t snapshot_restores = 0;

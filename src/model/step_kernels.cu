@@ -672,4 +672,215 @@ void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
   CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__launch_bounds__(256) __global__
+    void batch_greedy_kernel(const float* __restrict__ logits, int32_t vocab,
+                             const BatchStepInDev* in, BatchStepOutDev* out,
+                             BatchStepScratch* scratch) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  const int32_t row = int32_t(blockIdx.y);
+  in = kernels::pdl_coherent(in);
+  if (in->greedy[row] == 0) return;
+  logits = kernels::pdl_coherent(logits);
+  const unsigned long long best =
+      scan_row_argmax_key(logits + std::size_t(row) * std::size_t(vocab), vocab,
+                          int32_t(blockIdx.x), int32_t(gridDim.x));
+  if (threadIdx.x != 0) return;
+  atomicMax(&scratch->argmax_key[row], best);
+  __threadfence();
+  if (atomicAdd(&scratch->argmax_done[row], 1) + 1 == int32_t(gridDim.x)) {
+    const unsigned long long win = atomicExch(&scratch->argmax_key[row], 0ull);
+    scratch->argmax_done[row] = 0;
+    const int32_t picked = kernels::id_from_order_key(win);
+    out->tokens[row] = picked;
+    const kernels::SamplingConfig* config = in->configs[row];
+    if (config->token_counts != nullptr) atomicAdd(&config->token_counts[picked], 1);
+  }
+}
+
+}  // namespace
+
+void step_batch_greedy(const float* logits, int32_t vocab, int32_t B, const BatchStepInDev* in,
+                       BatchStepOutDev* out, BatchStepScratch* scratch, cudaStream_t s) {
+  if (B < 1 || B > kBatchMaxRows) throw std::invalid_argument("step_batch_greedy: B out of range");
+  if (vocab % 4 != 0) throw std::invalid_argument("step_batch_greedy: vocab must be a multiple of 4");
+  static const int32_t sms = [] {
+    int dev = 0, count = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        count > 0) {
+      return count;
+    }
+    return 128;
+  }();
+  const int32_t blocks_x = std::clamp(sms / B, 16, 64);
+  const dim3 grid(static_cast<unsigned int>(blocks_x), static_cast<unsigned int>(B));
+  CUDA_CHECK(kernels::pdl_launch(batch_greedy_kernel, grid, dim3(256), 0, s, logits, vocab, in,
+                                 out, scratch));
+}
+
+}  // namespace qwengine::model
+
+namespace qwengine::model {
+namespace {
+
+__launch_bounds__(256) __global__
+    void batch_greedy_verify_kernel(const float* __restrict__ logits, int32_t vocab, int32_t W,
+                                    const BatchVerifyInDev* in, BatchVerifyOutDev* out,
+                                    BatchVerifyScratch* scratch) {
+  kernels::pdl_wait();
+  kernels::pdl_trigger();
+  const int32_t b   = int32_t(blockIdx.z);
+  const int32_t col = int32_t(blockIdx.y);
+  in = kernels::pdl_coherent(in);
+  if (in->greedy[b] == 0) return;
+  int32_t extent = in->k[b];
+  if (extent < 0) extent = 0;
+  if (extent > W - 1) extent = W - 1;
+  if (col > extent) return;
+  logits = kernels::pdl_coherent(logits);
+  const int32_t row = b * W + col;
+  const unsigned long long best =
+      scan_row_argmax_key(logits + std::size_t(row) * dims::kVocab, vocab, int32_t(blockIdx.x),
+                          int32_t(gridDim.x));
+  if (threadIdx.x != 0) return;
+  atomicMax(&scratch->argmax_key[row], best);
+  __threadfence();
+  if (atomicAdd(&scratch->argmax_done[row], 1) + 1 != int32_t(gridDim.x)) return;
+  const unsigned long long win = atomicExch(&scratch->argmax_key[row], 0ull);
+  scratch->argmax_done[row] = 0;
+  StepOutDev* o = &out->out[b];
+  o->target[col] = kernels::id_from_order_key(win);
+  __threadfence();
+  if (atomicAdd(&scratch->accept_done[b], 1) + 1 != extent + 1) return;
+  __threadfence();
+  scratch->accept_done[b] = 0;
+  const int32_t* drafts = in->drafts[b];
+  int32_t a = 0;
+  while (a < extent && __ldcg(&o->target[a]) == drafts[a]) ++a;
+  const int32_t terminal = __ldcg(&o->target[a]);
+  for (int32_t i = 0; i < W; ++i) o->licensed[i] = 0;
+  for (int32_t i = 0; i < a; ++i) o->licensed[i] = drafts[i];
+  o->licensed[a] = terminal;
+  const int32_t produced = a + 1;
+  o->licensed_count = produced;
+  o->accepted = a;
+  o->anchor = terminal;
+  o->length = in->length[b] + produced;
+  const kernels::SamplingConfig* config = in->configs[b];
+  if (config->token_counts != nullptr) {
+    for (int32_t i = 0; i < produced; ++i) atomicAdd(&config->token_counts[o->licensed[i]], 1);
+  }
+}
+
+// Never triggers: every later kernel of the step starts after the copies landed, so they may read
+// cfg_out before their pdl_wait like any step descriptor.
+__global__ void batch_gather_configs_kernel(const BatchVerifyInDev* in, int32_t B,
+                                            kernels::SamplingConfig* cfg_out) {
+  kernels::pdl_wait();
+  in = kernels::pdl_coherent(in);
+  constexpr int kWords = int(sizeof(kernels::SamplingConfig) / sizeof(int32_t));
+  static_assert(sizeof(kernels::SamplingConfig) % sizeof(int32_t) == 0);
+  for (int32_t b = int32_t(blockIdx.x); b < B; b += int32_t(gridDim.x)) {
+    const auto* src = reinterpret_cast<const int32_t*>(in->configs[b]);
+    auto* dst = reinterpret_cast<int32_t*>(&cfg_out[b]);
+    for (int i = int(threadIdx.x); i < kWords; i += int(blockDim.x)) dst[i] = src[i];
+  }
+}
+
+__global__ void batch_scatter_dists_kernel(const kernels::DraftDistribution* src, int32_t slots,
+                                           const BatchVerifyInDev* in) {
+  kernels::pdl_trigger();
+  kernels::pdl_wait();
+  const int32_t b = int32_t(blockIdx.x);
+  in = kernels::pdl_coherent(in);
+  constexpr int kWords = int(sizeof(kernels::DraftDistribution) / sizeof(int32_t));
+  static_assert(sizeof(kernels::DraftDistribution) % sizeof(int32_t) == 0);
+  const auto* s = reinterpret_cast<const int32_t*>(kernels::pdl_coherent(src) +
+                                                   std::size_t(b) * std::size_t(slots));
+  auto* d = reinterpret_cast<int32_t*>(in->dists[b]);
+  if (d == nullptr) return;
+  for (int i = int(threadIdx.x); i < kWords * slots; i += int(blockDim.x)) d[i] = s[i];
+}
+
+__global__ void batch_draft_confidence_kernel(const kernels::DraftDistribution* dists,
+                                              int32_t slots, BatchVerifyOutDev* out) {
+  kernels::pdl_trigger();
+  const int j = threadIdx.x;
+  const int32_t b = int32_t(blockIdx.x);
+  if (j >= slots) return;
+  kernels::pdl_wait();
+  const kernels::DraftDistribution& d =
+      kernels::pdl_coherent(dists)[std::size_t(b) * std::size_t(slots) + std::size_t(j)];
+  StepOutDev* o = &out->out[b];
+  const int32_t token = kernels::pdl_coherent(o)->mtp_drafts[j];
+  float conf = 1.0f;
+  float expected = 1.0f;
+  if (d.n < 0) {
+    conf = d.probs[0];
+    expected = d.probs[0];
+  } else if (d.n > 0) {
+    conf = 0.0f;
+    expected = 0.0f;
+    for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
+      if (d.ids[i] == token) conf = d.probs[i];
+      expected += d.probs[i] * d.probs[i];
+    }
+  }
+  o->draft_conf[j] = conf;
+  o->draft_conf_expected[j] = expected;
+}
+
+}  // namespace
+
+void step_batch_greedy_verify(const float* logits, int32_t vocab, int32_t B, int32_t W,
+                              const BatchVerifyInDev* in, BatchVerifyOutDev* out,
+                              BatchVerifyScratch* scratch, cudaStream_t s) {
+  if (B < 1 || B > kBatchMaxRows || W < 1 || W > kStepMaxTokens || B * W > kBatchMaxVerifyRows) {
+    throw std::invalid_argument("step_batch_greedy_verify: B or W out of range");
+  }
+  if (vocab % 4 != 0) {
+    throw std::invalid_argument("step_batch_greedy_verify: vocab must be a multiple of 4");
+  }
+  static const int32_t sms = [] {
+    int dev = 0, count = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        count > 0) {
+      return count;
+    }
+    return 128;
+  }();
+  const int32_t blocks_x = std::clamp(sms / (B * W), 16, 64);
+  const dim3 grid(static_cast<unsigned int>(blocks_x), static_cast<unsigned int>(W),
+                  static_cast<unsigned int>(B));
+  CUDA_CHECK(kernels::pdl_launch(batch_greedy_verify_kernel, grid, dim3(256), 0, s, logits, vocab,
+                                 W, in, out, scratch));
+}
+
+void step_batch_gather_configs(const BatchVerifyInDev* in, int32_t B,
+                               kernels::SamplingConfig* cfg_out, cudaStream_t s) {
+  if (B < 1 || B > kBatchMaxRows) throw std::invalid_argument("step_batch_gather_configs: B");
+  CUDA_CHECK(kernels::pdl_launch(batch_gather_configs_kernel, dim3(unsigned(B)), dim3(32), 0, s,
+                                 in, B, cfg_out));
+}
+
+void step_batch_scatter_dists(const kernels::DraftDistribution* src, int32_t slots,
+                              const BatchVerifyInDev* in, int32_t B, cudaStream_t s) {
+  if (B < 1 || B > kBatchMaxRows) throw std::invalid_argument("step_batch_scatter_dists: B");
+  CUDA_CHECK(kernels::pdl_launch(batch_scatter_dists_kernel, dim3(unsigned(B)), dim3(256), 0, s,
+                                 src, slots, in));
+}
+
+void step_batch_draft_confidence(const kernels::DraftDistribution* dists, int32_t slots,
+                                 BatchVerifyOutDev* out, int32_t B, cudaStream_t s) {
+  if (B < 1 || B > kBatchMaxRows || slots > 32) {
+    throw std::invalid_argument("step_batch_draft_confidence: B or slots out of range");
+  }
+  CUDA_CHECK(kernels::pdl_launch(batch_draft_confidence_kernel, dim3(unsigned(B)), dim3(32), 0, s,
+                                 dists, slots, out));
+}
+
 }  // namespace qwengine::model

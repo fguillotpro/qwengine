@@ -14,6 +14,7 @@
 
 #include "kernels/common/memory.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/pdl.cuh"
 #include "kernels/linear/fp8/fp8_a16_codec.cuh"
 #include "kernels/linear/fp8/fp8_gemv.cuh"
 #include "kernels/linear/linear_output.cuh"
@@ -26,8 +27,10 @@ namespace qwengine::kernels::detail {
 
 template <int BlockRows, int BlockTokens, int BlockK, int WarpRows, int WarpTokens,
           int ActivationStages, int MinBlocksPerSm, Cache WeightCache = Cache::cg,
-          Cache ActivationCache = Cache::cg, bool RowFast = false>
+          Cache ActivationCache = Cache::cg, bool RowFast = false, int WeightPrefetch = 1>
 struct Fp8A16GemmSchedule {
+    // WeightPrefetch: K tiles of weight codes in flight in registers ahead of the MMAs (1 or 2).
+    static constexpr int kWeightPrefetch    = WeightPrefetch;
     // RowFast: row tiles on grid.x (CTAs resident together share one activation tile; for
     // narrow-N, long-K shapes whose activations, not weights, dominate the traffic).
     static constexpr bool kRowFast          = RowFast;
@@ -61,13 +64,19 @@ struct Fp8A16GemmSchedule {
     static_assert((kWarpRows % 16) == 0 && (kWarpTokens % 8) == 0);
     static_assert(kBlockK == 64 || kBlockK == 128);
     static_assert(kActivationStages == 2);
+    static_assert(kWeightPrefetch == 1 || kWeightPrefetch == 2);
     static_assert(kMinBlocksPerSm > 0);
     static_assert(kWarps >= 1 && kThreads <= 1024);
     static_assert(kSharedBytes <= 99 * 1024);
 };
 
+// Pdl (batched decode/verify launches through pdl_launch, see pdl.cuh): trigger dependents first,
+// put the first K tile's weight loads (immutable) in flight, then wait for the predecessor before
+// staging any activation. The epilogue policies read their inputs through pdl_coherent. Same
+// arithmetic either way.
 template <class Geometry, class Schedule, bool FullTokens, class Output,
-          class RowPolicy = Fp8GemvIdentityRows, bool PairRows = false, bool Int8 = false>
+          class RowPolicy = Fp8GemvIdentityRows, bool PairRows = false, bool Int8 = false,
+          bool Pdl = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_gemm_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
@@ -158,6 +167,25 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
         }
     };
 
+    // load_weight_regs through ld.global.cg (asm volatile), which ptxas keeps above
+    // griddepcontrol.wait: weight loads issued before pdl_wait().
+    [[maybe_unused]] const auto load_weight_regs_pinned = [&](int k_tile, uint2 (&wreg)[kPerThread]) {
+        const int k_begin = k_tile * BK;
+#pragma unroll
+        for (int s = 0; s < kPerThread; ++s) {
+            const int item = tid + s * THREADS;
+            if (item < kTotalChunks) {
+                const int local_row = item / kChunksPerRow;
+                const int col       = (item - local_row * kChunksPerRow) * 8;
+                const int row       = row_policy.weight_row(row_begin, local_row);
+                asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];"
+                             : "=r"(wreg[s].x), "=r"(wreg[s].y)
+                             : "l"(weight_codes + static_cast<std::int64_t>(row) * K + k_begin +
+                                   col));
+            }
+        }
+    };
+
     const auto widen_store_weights = [&](int stage, const uint2 (&wreg)[kPerThread]) {
         __nv_bfloat16* dst_stage = weight_shared + stage * BM * BK;
 #pragma unroll
@@ -184,72 +212,178 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
         }
     };
 
-    stage_activation(0, 0);
-    cp_commit();
-    {
-        uint2 wreg0[kPerThread];
-        load_weight_regs(0, wreg0);
-        widen_store_weights(0, wreg0);
-    }
-
     constexpr int kTiles = K / BK;
-#pragma unroll 1
-    for (int k_tile = 0; k_tile < kTiles; ++k_tile) {
-        const int stage = k_tile & 1;
-        cp_wait<0>();
-        __syncthreads();
-
-        const int next = k_tile + 1;
-        uint2 next_w[kPerThread];
-        if (next < kTiles) {
-            stage_activation(next & 1, next);
+    if constexpr (Schedule::kWeightPrefetch == 2) {
+        // Weight codes two K tiles ahead in registers (sets a / b by tile parity), so each
+        // load has two tiles of MMAs to land; the shared stages, the MMA order and therefore
+        // the results are the depth-1 loop's.
+        uint2 regs_a[kPerThread];
+        uint2 regs_b[kPerThread];
+        if constexpr (Pdl) {
+            pdl_trigger();
+            uint2 wreg0[kPerThread];
+            load_weight_regs_pinned(0, wreg0);
+            if (kTiles > 1) load_weight_regs_pinned(1, regs_b);
+            pdl_wait();
+            stage_activation(0, 0);
             cp_commit();
-            load_weight_regs(next, next_w);
+            widen_store_weights(0, wreg0);
+        } else {
+            stage_activation(0, 0);
+            cp_commit();
+            uint2 wreg0[kPerThread];
+            load_weight_regs(0, wreg0);
+            if (kTiles > 1) load_weight_regs(1, regs_b);
+            widen_store_weights(0, wreg0);
         }
-
-        unsigned a_fragments[2][MT][4];
-        unsigned b_fragments[2][NT][2];
-        const __nv_bfloat16* w_stage = weight_shared + stage * BM * BK;
-        const auto load_fragments = [&](int slot, int k_step) {
+        const auto compute_tile = [&](int stage) {
+            unsigned a_fragments[2][MT][4];
+            unsigned b_fragments[2][NT][2];
+            const __nv_bfloat16* w_stage = weight_shared + stage * BM * BK;
+            const auto load_fragments = [&](int slot, int k_step) {
 #pragma unroll
-            for (int mma_row = 0; mma_row < MT; ++mma_row) {
-                const int row = wm * WM + mma_row * 16 + a_row_offset;
-                const int col = k_step * 16 + a_col_offset;
-                ldmatrix_x4(a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
-                            a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
-                            smem_addr(&w_stage[row * BK + fp8_a16_shared_col_64(row, col)]));
-            }
-#pragma unroll
-            for (int mma_token = 0; mma_token < NT; ++mma_token) {
-                const int row = wn * WN + mma_token * 8 + b_inner_row;
-                const int col = k_step * 16 + b_col_offset;
-                ldmatrix_x2(b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1],
-                            smem_addr(&activation_shared[stage * BN * BK + row * BK +
-                                                         fp8_a16_shared_col_64(row, col)]));
-            }
-        };
-
-        load_fragments(0, 0);
-#pragma unroll
-        for (int k_step = 0; k_step < KSUB; ++k_step) {
-            const int slot = k_step & 1;
-            if (k_step + 1 < KSUB) { load_fragments(slot ^ 1, k_step + 1); }
-#pragma unroll
-            for (int mma_row = 0; mma_row < MT; ++mma_row) {
+                for (int mma_row = 0; mma_row < MT; ++mma_row) {
+                    const int row = wm * WM + mma_row * 16 + a_row_offset;
+                    const int col = k_step * 16 + a_col_offset;
+                    ldmatrix_x4(a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
+                                a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
+                                smem_addr(&w_stage[row * BK + fp8_a16_shared_col_64(row, col)]));
+                }
 #pragma unroll
                 for (int mma_token = 0; mma_token < NT; ++mma_token) {
-                    mma_bf16(
-                        accumulators[mma_row][mma_token][0], accumulators[mma_row][mma_token][1],
-                        accumulators[mma_row][mma_token][2], accumulators[mma_row][mma_token][3],
-                        a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
-                        a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
-                        b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1]);
+                    const int row = wn * WN + mma_token * 8 + b_inner_row;
+                    const int col = k_step * 16 + b_col_offset;
+                    ldmatrix_x2(b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1],
+                                smem_addr(&activation_shared[stage * BN * BK + row * BK +
+                                                             fp8_a16_shared_col_64(row, col)]));
+                }
+            };
+
+            load_fragments(0, 0);
+#pragma unroll
+            for (int k_step = 0; k_step < KSUB; ++k_step) {
+                const int slot = k_step & 1;
+                if (k_step + 1 < KSUB) { load_fragments(slot ^ 1, k_step + 1); }
+#pragma unroll
+                for (int mma_row = 0; mma_row < MT; ++mma_row) {
+#pragma unroll
+                    for (int mma_token = 0; mma_token < NT; ++mma_token) {
+                        mma_bf16(
+                            accumulators[mma_row][mma_token][0], accumulators[mma_row][mma_token][1],
+                            accumulators[mma_row][mma_token][2], accumulators[mma_row][mma_token][3],
+                            a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
+                            a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
+                            b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1]);
+                    }
                 }
             }
+        };
+        // Tile k: widen tile k + 1 from its set, refill the other set with tile k + 2.
+        const auto step = [&](int k_tile, const uint2 (&widen_src)[kPerThread],
+                              uint2 (&load_dst)[kPerThread]) {
+            cp_wait<0>();
+            __syncthreads();
+            const int next = k_tile + 1;
+            if (next < kTiles) {
+                stage_activation(next & 1, next);
+                cp_commit();
+            }
+            if (k_tile + 2 < kTiles) load_weight_regs(k_tile + 2, load_dst);
+            compute_tile(k_tile & 1);
+            if (next < kTiles) widen_store_weights(next & 1, widen_src);
+        };
+#pragma unroll 1
+        for (int k_tile = 0; k_tile < kTiles; k_tile += 2) {
+            step(k_tile, regs_b, regs_a);
+            if (k_tile + 1 < kTiles) step(k_tile + 1, regs_a, regs_b);
+        }
+    } else {
+        if constexpr (Pdl) {
+            pdl_trigger();
+            // ld.global.cg (asm volatile): ptxas keeps these above griddepcontrol.wait.
+            uint2 wreg0[kPerThread];
+#pragma unroll
+            for (int s = 0; s < kPerThread; ++s) {
+                const int item = tid + s * THREADS;
+                if (item < kTotalChunks) {
+                    const int local_row = item / kChunksPerRow;
+                    const int col       = (item - local_row * kChunksPerRow) * 8;
+                    const int row       = row_policy.weight_row(row_begin, local_row);
+                    asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];"
+                                 : "=r"(wreg0[s].x), "=r"(wreg0[s].y)
+                                 : "l"(weight_codes + static_cast<std::int64_t>(row) * K + col));
+                }
+            }
+            pdl_wait();
+            stage_activation(0, 0);
+            cp_commit();
+            widen_store_weights(0, wreg0);
+        } else {
+            stage_activation(0, 0);
+            cp_commit();
+            uint2 wreg0[kPerThread];
+            load_weight_regs(0, wreg0);
+            widen_store_weights(0, wreg0);
         }
 
-        if (next < kTiles) {
-            widen_store_weights(next & 1, next_w);
+#pragma unroll 1
+        for (int k_tile = 0; k_tile < kTiles; ++k_tile) {
+            const int stage = k_tile & 1;
+            cp_wait<0>();
+            __syncthreads();
+
+            const int next = k_tile + 1;
+            uint2 next_w[kPerThread];
+            if (next < kTiles) {
+                stage_activation(next & 1, next);
+                cp_commit();
+                load_weight_regs(next, next_w);
+            }
+
+            unsigned a_fragments[2][MT][4];
+            unsigned b_fragments[2][NT][2];
+            const __nv_bfloat16* w_stage = weight_shared + stage * BM * BK;
+            const auto load_fragments = [&](int slot, int k_step) {
+#pragma unroll
+                for (int mma_row = 0; mma_row < MT; ++mma_row) {
+                    const int row = wm * WM + mma_row * 16 + a_row_offset;
+                    const int col = k_step * 16 + a_col_offset;
+                    ldmatrix_x4(a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
+                                a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
+                                smem_addr(&w_stage[row * BK + fp8_a16_shared_col_64(row, col)]));
+                }
+#pragma unroll
+                for (int mma_token = 0; mma_token < NT; ++mma_token) {
+                    const int row = wn * WN + mma_token * 8 + b_inner_row;
+                    const int col = k_step * 16 + b_col_offset;
+                    ldmatrix_x2(b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1],
+                                smem_addr(&activation_shared[stage * BN * BK + row * BK +
+                                                             fp8_a16_shared_col_64(row, col)]));
+                }
+            };
+
+            load_fragments(0, 0);
+#pragma unroll
+            for (int k_step = 0; k_step < KSUB; ++k_step) {
+                const int slot = k_step & 1;
+                if (k_step + 1 < KSUB) { load_fragments(slot ^ 1, k_step + 1); }
+#pragma unroll
+                for (int mma_row = 0; mma_row < MT; ++mma_row) {
+#pragma unroll
+                    for (int mma_token = 0; mma_token < NT; ++mma_token) {
+                        mma_bf16(
+                            accumulators[mma_row][mma_token][0], accumulators[mma_row][mma_token][1],
+                            accumulators[mma_row][mma_token][2], accumulators[mma_row][mma_token][3],
+                            a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
+                            a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
+                            b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1]);
+                    }
+                }
+            }
+
+            if (next < kTiles) {
+                widen_store_weights(next & 1, next_w);
+            }
         }
     }
 

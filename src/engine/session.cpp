@@ -319,7 +319,8 @@ bool SessionStore::park_branch_raw(std::int32_t position, std::int32_t rope_delt
 bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
                                std::uint64_t protect_branch_id,
                                std::span<const VisionSpan> seq_vision,
-                               SessionStore* linear_source) {
+                               SessionStore* linear_source,
+                               const model::KvSpill* spill) {
     sync_async();
     SessionStore* src = linear_source != nullptr ? linear_source : this;
     if (src != this) src->sync_async();
@@ -350,7 +351,7 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
             checkpoint = std::move(ck);
         }
         std::vector<std::uint8_t> payload(need);
-        rt.snapshot_full_to(payload.data(), pos);
+        rt.snapshot_full_to(payload.data(), pos, spill);
         return park_branch_raw(pos, rt.rope_delta(), rt.ngram_history(), seq, payload,
                                protect_branch_id, seq_vision, std::move(checkpoint));
     } catch (const std::exception& error) {

@@ -2241,4 +2241,411 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
     }
 }
 
+// ============================================================================================
+// Batched (multi-sequence) entry point. qsa_attention_kernel<Format, true> with each row's
+// position and KV planes taken from its sequence's descriptor and slot view, launched with the
+// split count of a single-sequence call of W tokens, so every sequence's key range is split
+// exactly as in its own call; 2.1's merge kernel then runs unchanged over all B*W rows. The
+// single-sequence kernels above and their launch configurations are unchanged.
+// ============================================================================================
+namespace {
+
+template <QsaKvFormat Format>
+__global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void qsa_attention_batched_kernel(
+    const QsaSlotView* __restrict__ views, const BatchSeq* __restrict__ seqs, std::int32_t width,
+    const __nv_bfloat16* __restrict__ q, const std::int32_t* __restrict__ selected,
+    const std::int32_t* __restrict__ counts, std::int32_t splits, float* __restrict__ part_o,
+    float* __restrict__ part_ml) {
+    constexpr bool Split = true;
+    using E      = Elem<Format>;
+    using T      = typename E::type;
+    using Layout = std::conditional_t<Format == QsaKvFormat::K8V8, SharedLayoutK8V8, SharedLayout>;
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    T* sq         = reinterpret_cast<T*>(smem + Layout::q);
+    T* sk         = reinterpret_cast<T*>(smem + Layout::k);
+    T* sv         = reinterpret_cast<T*>(smem + Layout::v);
+    float* ss     = reinterpret_cast<float*>(smem + Layout::s);
+    T* sp         = reinterpret_cast<T*>(smem + Layout::p);
+    T* sp_lo      = reinterpret_cast<T*>(smem + Layout::p_lo);
+    int* spos     = reinterpret_cast<int*>(smem + Layout::pos);
+    float* salpha = reinterpret_cast<float*>(smem + Layout::alpha);
+    float* skscale = reinterpret_cast<float*>(smem + Layout::kscale);
+    float* svscale = reinterpret_cast<float*>(smem + Layout::vscale);
+    float* su_cur  = reinterpret_cast<float*>(smem + Layout::u_cur);
+
+    // Programmatic dependent (pdl.cuh): wait for qsa_qk_norm_rope_kv_append (and
+    // transitively w.qkv) before releasing qsa_attention_merge_kernel via pdl_trigger(),
+    // so merge can safely preload gate from qkv ahead of its own pdl_wait().
+    pdl_wait();
+    pdl_trigger();
+    q        = pdl_coherent(q);
+    selected = pdl_coherent(selected);
+    counts   = pdl_coherent(counts);
+    const int thread  = static_cast<int>(threadIdx.x);
+    const int warp    = thread >> 5;
+    const int lane    = thread & 31;
+    const int token   = static_cast<int>(blockIdx.x);
+    const int kv_head = static_cast<int>(blockIdx.y);
+    const int split   = static_cast<int>(blockIdx.z);
+    const int g       = lane >> 2;
+    const int c       = lane & 3;
+
+    // Row token = b*W + j of sequence b: position seqs[b].position + j, the slot's KV planes.
+    const int b             = token / width;
+    const BatchSeq seq      = pdl_coherent(seqs)[b];
+    const std::int64_t unit = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits + split;
+    if (seq.valid <= 0) {
+        // Padding row: split 0 publishes a zero partial of weight 1 and the other splits are
+        // empty, so 2.1's merge kernel writes exact zeros.
+        if (thread < qsa::kGroup) {
+            part_ml[(unit * qsa::kGroup + thread) * 2]     = split == 0 ? 0.0f : -INFINITY;
+            part_ml[(unit * qsa::kGroup + thread) * 2 + 1] = split == 0 ? 1.0f : 0.0f;
+        }
+        if (split == 0) {
+            float* dst = part_o + unit * qsa::kGroup * kD;
+            for (int i = thread; i < qsa::kGroup * kD; i += kThreads) dst[i] = 0.0f;
+        }
+        return;
+    }
+    const QsaSlotView view = views[seq.slot];
+    const KvPlanes cache{view.k, view.v, view.k_scale, view.v_scale};
+    const KeyList list = make_key_list(seq.position + (token - b * width), counts[token]);
+    const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks;
+    const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
+    const int base          = chunks / splits;
+    const int rem           = chunks % splits;
+    const int chunk_begin   = split * base + min(split, rem);
+    const int chunk_end     = chunk_begin + base + (split < rem ? 1 : 0);
+
+    if constexpr (Split) {
+        if (chunk_begin >= chunk_end) {  // no keys: publish empty ml; merge skips part_o
+            if (thread < qsa::kGroup) {
+                part_ml[(unit * qsa::kGroup + thread) * 2]     = -INFINITY;
+                part_ml[(unit * qsa::kGroup + thread) * 2 + 1] = 0.0f;
+            }
+            return;
+        }
+    }
+
+    // Query tile: rows 0..11 = query heads 12*kv_head + row, 12..15 = 0. K8V4: the query is
+    // Hadamard-rotated and kept as FP16 hi + lo (staged in sK) so the scores lose nothing to the
+    // FP16 rounding of the rotated query.
+    T* sq_lo = sk;
+    for (int row = warp; row < kRows; row += kWarps) {
+        float values[8];
+        if (row < qsa::kGroup) {
+            const __nv_bfloat16* src =
+                q + (static_cast<std::int64_t>(token) * qsa::kHeads + kv_head * qsa::kGroup + row) * kD;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(src[lane + 32 * r]);
+            if constexpr (kRotated<Format>) normalized_hadamard_d256_inplace(values, lane);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = 0.0f;
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const T hi = E::from_float(values[r]);
+            sq[row * kStride + lane + 32 * r] = hi;
+            if constexpr (kRotated<Format> && kSplitHiLo<Format>) {
+                sq_lo[row * kStride + lane + 32 * r] = E::from_float(values[r] - E::to_float(hi));
+            }
+        }
+    }
+    __syncthreads();
+    constexpr int kQRegs = kHalfGroup ? 2 : 4;
+    unsigned qa[kD / 16][kQRegs];
+    unsigned ql[(kRotated<Format> && kSplitHiLo<Format>) ? kD / 16 : 1][kQRegs];
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+        if constexpr (kHalfGroup) {
+            const int offset = (lane & 7) * kStride + ks * 16 + ((lane >> 3) & 1) * 8;
+            ldmatrix_x2(qa[ks][0], qa[ks][1], smem_addr(sq + offset));
+            if constexpr (kRotated<Format> && kSplitHiLo<Format>) {
+                ldmatrix_x2(ql[ks][0], ql[ks][1], smem_addr(sq_lo + offset));
+            }
+        } else {
+            const int offset = (lane & 15) * kStride + ks * 16 + (lane >> 4) * 8;
+            ldmatrix_x4(qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], smem_addr(sq + offset));
+            if constexpr (kRotated<Format> && kSplitHiLo<Format>) {
+                ldmatrix_x4(ql[ks][0], ql[ks][1], ql[ks][2], ql[ks][3], smem_addr(sq_lo + offset));
+            }
+        }
+    }
+
+    float o[8][kHalfGroup ? 2 : 4] = {};
+    // Softmax row state, owned by the 8 threads of row thread >> 3.
+    const int srow = thread >> 3;
+    const int ssub = thread & 7;
+    float m_run    = -INFINITY;
+    float l_run    = 0.0f;
+    // K8V8: O is accumulated in units of u_run (V = code * per-key scale; P carries scale / u).
+    float u_run    = 1.0f;
+
+    for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+        const int key_base = chunk * kChunkKeys;
+        const int valid    = min(kChunkKeys, list.keys - key_base);
+        if (thread < kChunkKeys) spos[thread] = thread < valid ? list.position(sel, key_base + thread) : -1;
+        __syncthreads();  // spos visible AND previous chunk's PV reads of sv/sp are done
+        int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            load_k8v8_k_and_prefetch_v(cache, kv_head, spos, sk, skscale, svscale, v_codes, thread);
+        } else {
+            load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
+        }
+
+        // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
+        {
+            float acc[kHalfGroup ? 2 : 4] = {};
+#pragma unroll
+            for (int ks = 0; ks < kD / 16; ks += 2) {
+                const int key = warp * 8 + (lane & 7);
+                const int col = ks * 16 + (lane >> 3) * 8;
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                if constexpr (kHalfGroup) {
+                    E::mma_half(acc, qa[ks], b0, b1);
+                    E::mma_half(acc, qa[ks + 1], b2, b3);
+                    if constexpr (kRotated<Format> && kSplitHiLo<Format>) {
+                        E::mma_half(acc, ql[ks], b0, b1);
+                        E::mma_half(acc, ql[ks + 1], b2, b3);
+                    }
+                } else {
+                    E::mma(acc, qa[ks], b0, b1);
+                    E::mma(acc, qa[ks + 1], b2, b3);
+                    if constexpr (kRotated<Format> && kSplitHiLo<Format>) {
+                        E::mma(acc, ql[ks], b0, b1);
+                        E::mma(acc, ql[ks + 1], b2, b3);
+                    }
+                }
+            }
+            const int key = warp * 8 + 2 * c;
+            float scale0 = kScaleLog2, scale1 = kScaleLog2;
+            if constexpr (kRotated<Format>) {
+                scale0 *= skscale[key];
+                scale1 *= skscale[key + 1];
+            }
+            const float s0 = key < valid ? acc[0] * scale0 : -INFINITY;
+            const float s1 = key + 1 < valid ? acc[1] * scale1 : -INFINITY;
+            store_vec(ss + g * kSStride + key, make_float2(s0, s1));
+            if constexpr (!kHalfGroup) {
+                const float s2 = key < valid ? acc[2] * scale0 : -INFINITY;
+                const float s3 = key + 1 < valid ? acc[3] * scale1 : -INFINITY;
+                store_vec(ss + (g + 8) * kSStride + key, make_float2(s2, s3));
+            }
+        }
+        __syncthreads();
+
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            unpack_k8v8_codes(v_codes, sv, thread);
+        }
+
+        // Online softmax over the chunk: 8 threads per row, 4 keys each. Warps with srow >= kGroup
+        // are padded zero rows and skip all softmax/exp2f/pack work uniformly (no warp divergence).
+        if (srow < qsa::kGroup) {
+            const float4 a = load_vec<float4>(ss + srow * kSStride + ssub * 4);
+            const float s4[4] = {a.x, a.y, a.z, a.w};
+            float m_local = fmaxf(fmaxf(s4[0], s4[1]), fmaxf(s4[2], s4[3]));
+            m_local = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 1));
+            m_local = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 2));
+            m_local = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 4));
+            const float m_new = fmaxf(m_run, m_local);  // finite: every chunk has a valid key
+            const float alpha = exp2f(m_run - m_new);
+            float p[4];
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                p[i] = exp2f(s4[i] - m_new);
+                sum += p[i];
+            }
+            sum += __shfl_xor_sync(kFullWarpMask, sum, 1);
+            sum += __shfl_xor_sync(kFullWarpMask, sum, 2);
+            sum += __shfl_xor_sync(kFullWarpMask, sum, 4);
+            l_run = l_run * alpha + sum;
+            m_run = m_new;
+            // P = hi + lo carries the probabilities to ~2^-17 (bf16) / ~2^-22 (fp16) through the MMA.
+            float alpha_out = alpha;
+            if constexpr (Format == QsaKvFormat::K8V8) {
+                // Fold each key's V scale into its probability, relative to the chunk's largest
+                // scale u, so the FP16 halves stay in [0, 1]; rescale O from the old unit to u.
+                float u = warp_max(svscale[lane]);
+                if (u == 0.0f) u = u_run;  // all-zero V rows: every scaled probability is 0
+#pragma unroll
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] / u;
+                alpha_out = alpha * (u_run / u);
+                u_run     = u;
+            }
+            const unsigned hi[2] = {E::pack(p[0], p[1]), E::pack(p[2], p[3])};
+            store_vec(sp + srow * kPStride + ssub * 4, make_uint2(hi[0], hi[1]));
+            if constexpr (kSplitHiLo<Format>) {
+                const float2 h0 = E::unpack(hi[0]);
+                const float2 h1 = E::unpack(hi[1]);
+                store_vec(sp_lo + srow * kPStride + ssub * 4,
+                          make_uint2(E::pack(p[0] - h0.x, p[1] - h0.y), E::pack(p[2] - h1.x, p[3] - h1.y)));
+            }
+            if (ssub == 0) salpha[srow] = alpha_out;
+            if (thread == 0) *su_cur = u_run;
+        }
+        __syncthreads();
+
+        // O = alpha * O + P V for this warp's 64 dims.
+        {
+            const float alpha0 = salpha[g];
+            const float alpha1 = !kHalfGroup ? salpha[g + 8] : 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                o[nt][0] *= alpha0;
+                o[nt][1] *= alpha0;
+                if constexpr (!kHalfGroup) {
+                    o[nt][2] *= alpha1;
+                    o[nt][3] *= alpha1;
+                }
+            }
+#pragma unroll
+            for (int kk = 0; kk < kChunkKeys / 16; ++kk) {
+                unsigned pa[kQRegs], pl[kQRegs];
+                if constexpr (kHalfGroup) {
+                    const int offset = (lane & 7) * kPStride + kk * 16 + ((lane >> 3) & 1) * 8;
+                    ldmatrix_x2(pa[0], pa[1], smem_addr(sp + offset));
+                    if constexpr (kSplitHiLo<Format>) ldmatrix_x2(pl[0], pl[1], smem_addr(sp_lo + offset));
+                } else {
+                    const int offset = (lane & 15) * kPStride + kk * 16 + (lane >> 4) * 8;
+                    ldmatrix_x4(pa[0], pa[1], pa[2], pa[3], smem_addr(sp + offset));
+                    if constexpr (kSplitHiLo<Format>) ldmatrix_x4(pl[0], pl[1], pl[2], pl[3], smem_addr(sp_lo + offset));
+                }
+#pragma unroll
+                for (int np = 0; np < 4; ++np) {
+                    const int key = kk * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+                    const int dim = warp * 64 + np * 16 + ((lane >> 4) << 3);
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + key * kStride + dim));
+                    if constexpr (kHalfGroup) {
+                        E::mma_half(o[2 * np], pa, b0, b1);
+                        E::mma_half(o[2 * np + 1], pa, b2, b3);
+                        if constexpr (kSplitHiLo<Format>) {
+                            E::mma_half(o[2 * np], pl, b0, b1);
+                            E::mma_half(o[2 * np + 1], pl, b2, b3);
+                        }
+                    } else {
+                        E::mma(o[2 * np], pa, b0, b1);
+                        E::mma(o[2 * np + 1], pa, b2, b3);
+                        if constexpr (kSplitHiLo<Format>) {
+                            E::mma(o[2 * np], pl, b0, b1);
+                            E::mma(o[2 * np + 1], pl, b2, b3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (Split) {
+        if (ssub == 0 && srow < qsa::kGroup) {
+            part_ml[(unit * qsa::kGroup + srow) * 2]     = m_run;
+            part_ml[(unit * qsa::kGroup + srow) * 2 + 1] = l_run;
+        }
+        float* dst = part_o + unit * qsa::kGroup * kD;
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            const float u_final = *su_cur;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                o[nt][0] *= u_final;
+                o[nt][1] *= u_final;
+                if constexpr (!kHalfGroup) {
+                    o[nt][2] *= u_final;
+                    o[nt][3] *= u_final;
+                }
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int dim = warp * 64 + nt * 8 + 2 * c;
+            if (g < qsa::kGroup) store_vec(dst + g * kD + dim, make_float2(o[nt][0], o[nt][1]));
+            if constexpr (!kHalfGroup) {
+                if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
+            }
+        }
+    }
+}
+
+std::once_flag g_attention_batched_attributes_once;
+
+template <QsaKvFormat Format>
+void launch_batched(const QsaSlotView* views, const BatchSeq* seqs, int32_t B, int32_t W,
+                    const __nv_bfloat16* q, const __nv_bfloat16* qkv, const int32_t* selected,
+                    const int32_t* counts, int32_t splits, float* part_o, float* part_ml,
+                    __nv_bfloat16* out, cudaStream_t stream) {
+    constexpr int kAttnSmem =
+        Format == QsaKvFormat::K8V8 ? SharedLayoutK8V8::bytes : SharedLayout::bytes;
+    const int32_t rows = B * W;
+    const dim3 grid(static_cast<unsigned>(rows), qsa::kKvHeads, static_cast<unsigned>(splits));
+    CUDA_CHECK(pdl_launch(qsa_attention_batched_kernel<Format>, grid, dim3(kThreads), kAttnSmem,
+                          stream, views, seqs, W, q, selected, counts, splits, part_o, part_ml));
+    CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format>, dim3(rows * qsa::kHeads),
+                          dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
+                          static_cast<const float*>(part_ml), splits, qkv, out));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace
+
+size_t qsa_attention_batched_workspace_bytes(int32_t B, int32_t W) {
+    if (B < 1 || W < 1 || W > kMaxBatchWidth) return 0;
+    // part_o [B*W][2][splits][8][256] + part_ml [B*W][2][splits][8][2], FP32 (also for 1 split).
+    const std::size_t units = static_cast<std::size_t>(B) * W * qsa::kKvHeads *
+                              qsa_attention_splits(W) * qsa::kGroup;
+    return units * (kD + 2) * sizeof(float);
+}
+
+void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const BatchSeq* seqs,
+                           int32_t B, int32_t W, const __nv_bfloat16* q,
+                           const __nv_bfloat16* qkv, const int32_t* selected,
+                           const int32_t* counts, void* workspace, size_t workspace_bytes,
+                           __nv_bfloat16* out, cudaStream_t stream) {
+    if (views == nullptr || seqs == nullptr || B < 1 || B > 65535 || W < 1 || W > kMaxBatchWidth) {
+        throw std::invalid_argument(
+            "qsa_attention_batched: need views, seqs, 1 <= B <= 65535, 1 <= W <= kMaxBatchWidth");
+    }
+    std::call_once(g_attention_batched_attributes_once, [] {
+        const void* kernels[] = {
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V4>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V8>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K4V4>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::BF16>),
+        };
+        for (const void* kernel : kernels) {
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            SharedLayout::bytes));
+        }
+    });
+    // The single-sequence split count for W tokens (> 1 on any GPU with >= 2*W SMs); the split
+    // path is used even if it is 1, which is then no longer bit-exact to 2.1's unsplit kernels.
+    const int32_t splits = qsa_attention_splits(W);
+    if (workspace == nullptr || workspace_bytes < qsa_attention_batched_workspace_bytes(B, W)) {
+        throw std::invalid_argument("qsa_attention_batched: workspace too small");
+    }
+    const std::size_t units = static_cast<std::size_t>(B) * W * qsa::kKvHeads * splits * qsa::kGroup;
+    float* part_o  = static_cast<float*>(workspace);
+    float* part_ml = part_o + units * kD;
+    switch (format) {
+    case QsaKvFormat::K8V4:
+        launch_batched<QsaKvFormat::K8V4>(views, seqs, B, W, q, qkv, selected, counts, splits,
+                                          part_o, part_ml, out, stream);
+        return;
+    case QsaKvFormat::K8V8:
+        launch_batched<QsaKvFormat::K8V8>(views, seqs, B, W, q, qkv, selected, counts, splits,
+                                          part_o, part_ml, out, stream);
+        return;
+    case QsaKvFormat::K4V4:
+        launch_batched<QsaKvFormat::K4V4>(views, seqs, B, W, q, qkv, selected, counts, splits,
+                                          part_o, part_ml, out, stream);
+        return;
+    case QsaKvFormat::BF16:
+        launch_batched<QsaKvFormat::BF16>(views, seqs, B, W, q, qkv, selected, counts, splits,
+                                          part_o, part_ml, out, stream);
+        return;
+    }
+    throw std::invalid_argument("qsa_attention_batched: unknown format");
+}
+
 }  // namespace qwengine::kernels

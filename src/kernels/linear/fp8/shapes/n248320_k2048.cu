@@ -58,7 +58,16 @@ void launch_a16(const Fp8Call& call) {
     rest.epilogue = &epilogue;
     launch_tail(rest);
 }
+using Batched32 = Fp8A16GemmTile64x32K128;
 } // namespace
 
-const Fp8ShapeEntry kFp8N248320K2048{248320, 2048, kKind, launch_a16, nullptr, kFp8AutoNeverA8};
+// Batched verify steps (BatchRunner, B x W rows): at 17..32 rows a 64 x 32 GEMM tile with a
+// 128-wide K step reads the activations from L2 once per 64 rows instead of once per 16-row K-split
+// CTA (2 GB of L2 reads at 32 rows). In-model (CUPTI) at 32 rows: 319-358 us vs 405-446 us; at
+// 16 rows the K-split stays (317-361 us vs 324-342 us for 64 x 16 and 128 x 16 tiles).
+const Fp8ShapeEntry kFp8N248320K2048{
+    248320, 2048, kKind, launch_a16, nullptr, kFp8AutoNeverA8, nullptr, nullptr, kFp8AutoNeverA8,
+    nullptr, nullptr,
+    launch_fp8_a16_batched<launch_a16, launch_a16, launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>,
+                           launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>, launch_a16>};
 } // namespace qwengine::kernels::detail

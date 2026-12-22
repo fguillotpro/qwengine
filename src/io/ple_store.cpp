@@ -365,8 +365,8 @@ void PleStore::start_background_prewarm(bool allow_partial) {
 
     // With allow_partial (the engine) and without 8 GiB left over for the whole table, prewarm the
     // part that leaves 8 GiB: the rows are hashed uniformly over the shards, so a resident
-    // fraction serves about that fraction of the lookups from RAM. Under 1 GiB of budget it is
-    // skipped.
+    // fraction serves about that fraction of the lookups from RAM (each miss is a random disk
+    // read that a batched step waits for at layer 1). Under 1 GiB of budget it is skipped.
     constexpr std::uint64_t kKeepBytes = 8ULL << 30;
     const std::uint64_t need_bytes     = table_bytes() + kKeepBytes;
     const std::uint64_t avail          = query_mem_available_bytes();
@@ -385,8 +385,8 @@ void PleStore::start_background_prewarm(bool allow_partial) {
                      double(table_bytes()) / double(1ULL << 30), double(avail) / double(1ULL << 30));
     }
 
-    // Whole files when the table fits; else the PLE shards' byte ranges in shard order up to the
-    // budget.
+    // Whole files when the table fits (2.1's prewarm); else the PLE shards' byte ranges in shard
+    // order up to the budget.
     struct PrewarmTarget {
         std::filesystem::path path;
         void* addr         = nullptr;  // mapping address of byte `offset`
@@ -612,7 +612,7 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
                                    std::uint8_t* staging) {
     if (async_active_) gather_tokens_finish();
     if (T <= 0) return;
-    if (T > kAsyncMaxT) {
+    if (T > kAsyncTokensMaxT) {
         gather_tokens(tokens, T, history, staging);
         return;
     }
@@ -628,6 +628,58 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
 #endif
     }
     ngram_row_ids(params_, tokens, T, history, async_ids_);
+    dispatch_async(staging, n);
+}
+
+void PleStore::gather_rows_begin(const std::int32_t* tokens, const NgramHistory* histories, int T,
+                                 std::uint8_t* staging) {
+    if (async_active_) gather_tokens_finish();
+    if (T <= 0) return;
+    if (T > kAsyncMaxT) {
+        throw std::invalid_argument("PleStore::gather_rows_begin: more than 32 rows");
+    }
+    const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    refresh_residency();
+    ensure_gather_pool();
+    while (workers_left_.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+    for (int t = 0; t < T; ++t) {
+        ngram_row_ids(params_, tokens + t, 1, histories[t],
+                      async_ids_ + static_cast<std::size_t>(t) * kNgramHeads);
+    }
+    dispatch_async(staging, n);
+}
+
+void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramHistory* histories,
+                                 int B, std::uint8_t* staging) {
+    if (async_active_) gather_tokens_finish();
+    if (B <= 0 || W <= 0) return;
+    if (B * W > kAsyncMaxT) {
+        throw std::invalid_argument("PleStore::gather_seqs_begin: more than 32 rows");
+    }
+    const std::size_t n = static_cast<std::size_t>(B) * W * kNgramHeads;
+    refresh_residency();
+    ensure_gather_pool();
+    while (workers_left_.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+    for (int b = 0; b < B; ++b) {
+        ngram_row_ids(params_, tokens + static_cast<std::size_t>(b) * W, W, histories[b],
+                      async_ids_ + static_cast<std::size_t>(b) * W * kNgramHeads);
+    }
+    dispatch_async(staging, n);
+}
+
+void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n) {
     {
         std::lock_guard lock(pool_mu_);
         job_ids_     = async_ids_;

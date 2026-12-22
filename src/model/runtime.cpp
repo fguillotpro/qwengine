@@ -21,12 +21,42 @@ namespace qwengine::model {
 namespace {
 
 constexpr int32_t kDefaultDraftVocab = 32768;
+// Drafter sliding window (DFlash2 / DMTP K/V rings): a prefill writes only the positions within
+// this many tokens before its last snapshot or the sequence's end.
+constexpr int32_t kSwaKeepRing = 2048;
+
+bool has_mrope_arrays(const VisionPrefillInput* vision) noexcept {
+    return vision->mrope_t != nullptr && vision->mrope_h != nullptr && vision->mrope_w != nullptr;
+}
 
 bool has_mrope_arrays(const VisionPrefillInput* vision) noexcept {
     return vision->mrope_t != nullptr && vision->mrope_h != nullptr && vision->mrope_w != nullptr;
 }
 
 }  // namespace
+
+std::uint64_t ModelRuntime::slots_state_budget(const StateOptions& state, int32_t slots) {
+    const std::uint64_t full = ModelState::device_bytes(state);
+    if (slots <= 1) return full;
+    bool vmm = true;  // as ModelState: QWENGINE_KV_VMM=0 allocates every slot in full
+    if (const char* env = std::getenv("QWENGINE_KV_VMM")) vmm = std::atoi(env) != 0;
+    const std::uint64_t other = vmm ? ModelState::initial_device_bytes(state) : full;
+    return full + std::uint64_t(slots - 1) * other;
+}
+
+std::uint64_t ModelRuntime::extra_slot_graph_bytes(int32_t slots) {
+    if (slots <= 1) return 0;
+    constexpr std::uint64_t kSlotGraphBytes = 64ull << 20;  // decode graphs + step buffers (~55 MiB)
+    // Batched verify: graphs for B = 2..min(slots, 8) at the W table's widths (W <= 4: 34 MiB at
+    // B <= 4, 72-96 MiB at B <= 8, so 16 MiB per B), the batched drafter's scratch and the
+    // runner's step buffers.
+    constexpr std::uint64_t kVerifyGraphBytesPerB = 16ull << 20;
+    constexpr std::uint64_t kRunnerBufferBytes    = 4ull << 20;
+    const auto bmax = std::uint64_t(std::min<int32_t>(slots, dims::kMaxStepTokens));
+    const std::uint64_t verify =
+        (bmax - 1) * kVerifyGraphBytesPerB + dflash_batch_scratch_bytes() + kRunnerBufferBytes;
+    return std::uint64_t(slots - 1) * kSlotGraphBytes + verify;
+}
 
 int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
                                            int32_t model_max_positions) {
@@ -70,17 +100,21 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
         sopt.has_dflash  = has_dflash;
         sopt.loop_passes = loop_passes;
         WorkspaceOptions wsopt;
-        wsopt.max_tokens = std::max<int32_t>(options.prefill_chunk, dims::kMaxStepTokens);
-        wsopt.logit_rows = std::max<int32_t>(options.logit_rows, dims::kMaxStepTokens);
+        wsopt.batch_rows = options.slots > 1 ? WorkspaceOptions::kBatchRows : 0;
+        wsopt.max_tokens = std::max<int32_t>({options.prefill_chunk, dims::kMaxStepTokens,
+                                              wsopt.batch_rows});
+        wsopt.logit_rows = std::max<int32_t>({options.logit_rows, dims::kMaxStepTokens,
+                                              wsopt.batch_rows});
         wsopt.max_blocks = (ctx + 3) / 4;
         wsopt.dense_bf16 = options.dense_bf16;
         wsopt.has_dflash = has_dflash;
         wsopt.has_loop   = has_loop;
-        // Every sequence slot may grow to the full context (one shared workspace).
-        const std::uint64_t need =
-            fixed_est + extra_reserve +
-            ModelState::device_bytes(sopt) * std::uint64_t(std::max<int32_t>(1, options.slots)) +
-            WorkspaceBuffer::device_bytes(wsopt);
+        // One slot may grow to the full context; the others start at their initial mapping and
+        // grow as VRAM admission allows (one shared workspace).
+        const int32_t slots = std::max<int32_t>(1, options.slots);
+        const std::uint64_t need = fixed_est + extra_reserve + slots_state_budget(sopt, slots) +
+                                   extra_slot_graph_bytes(slots) +
+                                   WorkspaceBuffer::device_bytes(wsopt);
         return need <= free_vram;
     };
 
@@ -150,13 +184,17 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         est_sopt.has_mtp     = options_.mtp;
         est_sopt.has_dflash  = has_dflash;
         est_sopt.loop_passes = has_loop ? (options_.loop_depth > 1 ? options_.loop_depth : 2) : 1;
-        const std::uint64_t est_state_bytes = ModelState::device_bytes(est_sopt);
+        // All slots (one at full context) and their graphs.
+        const int32_t est_slots = std::max<int32_t>(1, options_.slots);
+        const std::uint64_t est_state_bytes =
+            slots_state_budget(est_sopt, est_slots) + extra_slot_graph_bytes(est_slots);
         const int32_t est_cap =
             ((options_.max_context + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens) *
             kernels::kQsaKvPageTokens;
         WorkspaceOptions est_wsopt;
-        est_wsopt.max_tokens = options_.prefill_chunk;
-        est_wsopt.logit_rows = options_.logit_rows;
+        est_wsopt.batch_rows = options_.slots > 1 ? WorkspaceOptions::kBatchRows : 0;
+        est_wsopt.max_tokens = std::max(options_.prefill_chunk, est_wsopt.batch_rows);
+        est_wsopt.logit_rows = std::max(options_.logit_rows, est_wsopt.batch_rows);
         est_wsopt.max_blocks = (est_cap + 3) / 4;
         est_wsopt.dense_bf16 = options_.dense_bf16;
         est_wsopt.has_dflash = has_dflash;
@@ -265,15 +303,20 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         slots_.reserve(static_cast<std::size_t>(nslots));
         for (int32_t i = 0; i < nslots; ++i) {
             SequenceSlot s;
-            s.state = std::make_unique<ModelState>(sopt);
+            s.state        = std::make_unique<ModelState>(sopt);
+            s.draft_stream = static_cast<uint32_t>(i) & 31u;
             slots_.push_back(std::move(s));
         }
         active_slot_ = 0;
         state_       = slots_[0].state.get();
 
         WorkspaceOptions wsopt;
-        wsopt.max_tokens = options_.prefill_chunk;
-        wsopt.logit_rows = options_.logit_rows;
+        wsopt.batch_rows = nslots > 1 ? WorkspaceOptions::kBatchRows : 0;
+        // A batched step runs up to batch_rows rows through the same buffers, even with a smaller
+        // prefill chunk.
+        wsopt.max_tokens = std::max(options_.prefill_chunk, wsopt.batch_rows);
+        // lm_head of a batched verify step (options_.logit_rows keeps slicing full prefill logits).
+        wsopt.logit_rows = std::max(options_.logit_rows, wsopt.batch_rows);
         wsopt.max_blocks = (state_->capacity() + 3) / 4;
         wsopt.dense_bf16 = options_.dense_bf16;
         wsopt.has_dflash = has_dflash;
@@ -295,6 +338,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
         std::size_t free_vram = 0, total_vram = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        if (nslots > 1) {
+            // Keep one slot's growth to the full context and the other slots' graphs free (one
+            // slot: 2.1's rule).
+            const std::uint64_t keep = (state_->bytes() - state_->mapped_bytes()) +
+                                       extra_slot_graph_bytes(nslots);
+            free_vram -= std::min<std::size_t>(free_vram, keep);
+        }
         constexpr std::uint64_t kPleEstBytes = 20ULL << 30;
         const bool likely_ple_vram =
             (force_ple_vram == 1) ||
@@ -351,8 +401,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             spdlog::info("loaded PLE table into VRAM ({:.2f} GiB in {:.2f} s)",
                          double(ple_total_bytes) / double(1ULL << 30), ple_secs);
         } else {
+            // Host PLE rows of a prefill chunk or of a batched step (workspace max_tokens rows).
             const std::size_t ple_bytes =
-                std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
+                std::size_t(wsopt.max_tokens) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_[0] = MappedHostBuffer(ple_bytes);
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm(options_.ple_prewarm_partial);
@@ -433,6 +484,11 @@ void ModelRuntime::bind_slot(int32_t slot) {
     cur.dflash_supp_ids       = dflash_supp_ids_;
     cur.dflash_supp_count     = dflash_supp_count_;
     cur.dflash_supp_write_pos = dflash_supp_write_pos_;
+    if (!shared_seq_) {
+        cur.seq          = seq_;
+        cur.draft_stream = draft_stream_;
+    }
+    cur.swa_gap_end           = swa_gap_end_;
 
     // Bind target slot.
     active_slot_              = slot;
@@ -446,6 +502,11 @@ void ModelRuntime::bind_slot(int32_t slot) {
     dflash_supp_ids_          = dst.dflash_supp_ids;
     dflash_supp_count_        = dst.dflash_supp_count;
     dflash_supp_write_pos_    = dst.dflash_supp_write_pos;
+    if (!shared_seq_) {
+        seq_          = dst.seq;
+        draft_stream_ = dst.draft_stream;
+    }
+    swa_gap_end_              = dst.swa_gap_end;
     if (!dflash_supp_stamp_.empty()) {
         if (++dflash_supp_epoch_ == 0) {
             std::fill(dflash_supp_stamp_.begin(), dflash_supp_stamp_.end(), 0u);
@@ -470,7 +531,12 @@ void ModelRuntime::reset_sequence() {
     position_   = 0;
     rope_delta_ = 0;
     last_rows_  = 0;
+    swa_gap_end_ = 0;
     reset_dflash_supplement();
+}
+
+bool ModelRuntime::drafter_ring_complete() const noexcept {
+    return swa_gap_end_ == 0 || position_ - kSwaKeepRing >= swa_gap_end_;
 }
 
 EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput> images,
@@ -501,6 +567,15 @@ EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput>
     out.embeds     = dev_base;
     out.token_positions.reserve(static_cast<std::size_t>(total_tokens));
 
+    // The scratch for the largest uncached image, allocated once (vision_growth_bytes counts it).
+    int32_t max_patches = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        if (vision_encoder_->is_cached(img.content_hash, img.grid_h, img.grid_w)) continue;
+        max_patches = std::max(max_patches, img.grid_h * img.grid_w);
+    }
+    if (max_patches > 0) vision_encoder_->ensure_scratch(max_patches);
+
     int64_t cursor = 0;
     for (const auto& img : images) {
         if (img.token_offset + img.token_count <= min_token_pos) continue;
@@ -513,6 +588,27 @@ EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput>
         cursor += img.token_count;
     }
     return out;
+}
+
+std::size_t ModelRuntime::vision_growth_bytes(std::span<const VisionImageInput> images,
+                                              int32_t slot) const {
+    if (images.empty() || !vision_encoder_) return 0;
+    int64_t tokens          = 0;
+    int32_t max_patches     = 0;
+    std::size_t cache_bytes = 0;
+    for (const auto& img : images) {
+        tokens += img.token_count;
+        if (vision_encoder_->is_cached(img.content_hash, img.grid_h, img.grid_w)) continue;
+        max_patches = std::max(max_patches, img.grid_h * img.grid_w);
+        const std::size_t out =
+            std::size_t(img.token_count) * dims::kVisionOutHidden * sizeof(__nv_bfloat16);
+        if (img.content_hash != 0 && out <= VisionEncoder::kEmbedCacheMaxBytes) cache_bytes += out;
+    }
+    std::size_t bytes = vision_encoder_->encode_growth_bytes(max_patches, cache_bytes);
+    const std::size_t embed =
+        std::size_t(tokens) * dims::kVisionOutHidden * sizeof(__nv_bfloat16);
+    if (slots_.at(std::size_t(slot)).vision_embed_buf.bytes < embed) bytes += embed;
+    return bytes;
 }
 
 void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
@@ -566,7 +662,15 @@ void ModelRuntime::sync_dflash_supplement(cudaStream_t s) {
 uint32_t ModelRuntime::next_seq() {
     ++seq_;
     if (seq_ == 0) seq_ = 1;
-    return seq_;
+    if (shared_seq_) return seq_;
+    // Stream s > 0 flips the top 5 bits: distinct from every other stream's values until a slot
+    // has run 2^27 steps, and never 0.
+    return seq_ ^ (draft_stream_ << 27);
+}
+
+void ModelRuntime::set_draft_stream(uint32_t stream) {
+    if (stream >= 32) throw std::out_of_range("ModelRuntime::set_draft_stream: stream >= 32");
+    draft_stream_ = stream;
 }
 
 void ModelRuntime::commit(std::span<const int32_t> tokens) {
@@ -586,7 +690,6 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     note_dflash_tokens(tokens);
     const int32_t total_end = position_ + int32_t(tokens.size());
     state_->ensure_capacity(total_end);
-    constexpr int32_t kSwaKeepRing = 2048;
     const int32_t swa_keep_from =
         (hooks && hooks->after_chunk)
             ? std::min(std::max(total_end, hooks->sequence_end), hooks->min_snapshot_position) -
@@ -612,6 +715,9 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
         const bool skip_swa = (position_ + T) <= swa_keep_from;
+        if (skip_swa && (dflash_weights_.loaded() || dmtp_weights_.loaded())) {
+            swa_gap_end_ = position_ + T;
+        }
         prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa, vision);
         done += std::size_t(T);
     }
@@ -916,6 +1022,7 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
     position_  = position;
     history_   = history;
     last_rows_ = 0;
+    swa_gap_end_ = 0;  // snapshots hold complete drafter rings
 }
 
 std::size_t ModelRuntime::full_snapshot_bytes(int32_t position) const {
@@ -934,9 +1041,12 @@ std::size_t ModelRuntime::full_snapshot_bytes(int32_t position) const {
     return total;
 }
 
-void ModelRuntime::snapshot_full_to(void* host, int32_t position) const {
+void ModelRuntime::snapshot_full_to(void* host, int32_t position, const KvSpill* spill) const {
     if (position < 0 || position > options_.max_context) {
         throw std::out_of_range("snapshot_full_to: position out of range");
+    }
+    if (spill != nullptr && position > spill->to) {
+        throw std::logic_error("snapshot_full_to: the KV spill does not cover the position");
     }
     auto* dst = static_cast<unsigned char*>(host);
     int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
@@ -958,10 +1068,20 @@ void ModelRuntime::snapshot_full_to(void* host, int32_t position) const {
          std::size_t(kernels::kQsaKvPageTokens)) *
         std::size_t(kernels::kQsaKvPageTokens);
     const unsigned char* base = state_->base();
+    const unsigned char* spilled = spill != nullptr ? spill->data.data() : nullptr;
     for (const auto& r : ModelState::position_regions(state_->options())) {
         const std::size_t nb = std::min(r.bytes, page_tokens * r.bytes_per_token);
-        if (nb > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(dst, base + r.offset, nb, cudaMemcpyDeviceToHost, stream_));
+        std::size_t on_device = nb;
+        if (spill != nullptr) {
+            const std::size_t lo  = r.bytes_below(spill->from);
+            const std::size_t end = r.bytes_below(spill->to);
+            on_device             = std::min(nb, lo);
+            if (nb > lo) std::memcpy(dst + lo, spilled, nb - lo);
+            if (end > lo) spilled += end - lo;
+        }
+        if (on_device > 0) {
+            CUDA_CHECK(
+                cudaMemcpyAsync(dst, base + r.offset, on_device, cudaMemcpyDeviceToHost, stream_));
         }
         dst += (nb + 255) / 256 * 256;
     }
@@ -1005,6 +1125,7 @@ void ModelRuntime::restore_full_from(const void* host, int32_t position,
     position_  = position;
     history_   = history;
     last_rows_ = 0;
+    swa_gap_end_ = 0;  // snapshots hold complete drafter rings
 }
 
 void ModelRuntime::restore_full_from_at(const void* full_host, int32_t full_position,
@@ -1050,9 +1171,10 @@ void ModelRuntime::restore_full_from_at(const void* full_host, int32_t full_posi
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    position_  = target_position;
-    history_   = history;
-    last_rows_ = 0;
+    position_    = target_position;
+    history_     = history;
+    last_rows_   = 0;
+    swa_gap_end_ = 0;  // snapshots hold complete drafter rings
 }
 
 std::string ModelRuntime::summary() const {
