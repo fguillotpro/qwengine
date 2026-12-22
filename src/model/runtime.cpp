@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
+#include "model/mrope.h"
 #include "qwengine/types.h"
 
 #include <spdlog/spdlog.h>
@@ -20,6 +21,10 @@ namespace qwengine::model {
 namespace {
 
 constexpr int32_t kDefaultDraftVocab = 32768;
+
+bool has_mrope_arrays(const VisionPrefillInput* vision) noexcept {
+    return vision->mrope_t != nullptr && vision->mrope_h != nullptr && vision->mrope_w != nullptr;
+}
 
 }  // namespace
 
@@ -588,7 +593,10 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         stage_slot_ = 0;
     }
-    if (vision != nullptr) {
+    // rope_delta_ is the delta valid at position_: prefill_chunk advances it from the 3D positions
+    // of each chunk, so snapshots taken between chunks (before or between images) record the delta
+    // a text continuation from there needs. Without position arrays only the prompt total is known.
+    if (vision != nullptr && !has_mrope_arrays(vision)) {
         rope_delta_ = vision->rope_delta;
     }
     std::size_t done = 0;
@@ -603,6 +611,12 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool skip_swa = (position_ + T) <= swa_keep_from;
         prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa, vision);
         done += std::size_t(T);
+    }
+    if (vision != nullptr && has_mrope_arrays(vision) && position_ == vision->prompt_len &&
+        rope_delta_ != vision->rope_delta) {
+        spdlog::warn("prefill: tracked mRoPE delta {} differs from the prompt's {}; using the prompt's",
+                     rope_delta_, vision->rope_delta);
+        rope_delta_ = vision->rope_delta;
     }
     if (!hooks) CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
@@ -666,8 +680,8 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         if (async_pipe) io.ple_done = stage_done_[slot];
     }
 
-    if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
-        vision->mrope_w != nullptr) {
+    const bool use_mrope = vision != nullptr && has_mrope_arrays(vision);
+    if (use_mrope) {
         const int32_t ld     = T + 1;
         int32_t* mrope_stage = pos + T;
         int32_t* dst_t       = mrope_stage;
@@ -707,6 +721,14 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                 io.vision_count     = vcount;
             }
         }
+    } else if (rope_delta_ != 0) {
+        // Text continuing a sequence that holds an image (restored snapshot): every axis is
+        // seq_pos + rope_delta, as in decode. mrope_pos is idle on this path and holds the scalar.
+        int32_t* delta_stage = pos + T;
+        delta_stage[0]       = rope_delta_;
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, delta_stage, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_));
+        io.rope_delta_dev = w.mrope_pos;
     }
 
     if (async_pipe && ple_in_vram()) {
@@ -774,6 +796,11 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     history_   = history_.advanced(tokens, T, eos);
     position_ += T;
     last_rows_ = T;
+    if (use_mrope) {
+        rope_delta_ = mrope_next_position(vision->mrope_t, vision->mrope_h, vision->mrope_w, p0,
+                                          position_, p0 + rope_delta_) -
+                      position_;
+    }
     if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
 }
 
