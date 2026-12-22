@@ -228,6 +228,7 @@ qwengine::RequestOptions to_request_options(const GenerationRequest& request,
     qwengine::RequestOptions options;
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = true;
+    options.execution.allow_disk_cache        = request.kv_disk_cache;
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;

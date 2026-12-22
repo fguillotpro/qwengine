@@ -29,10 +29,6 @@ bool has_mrope_arrays(const VisionPrefillInput* vision) noexcept {
     return vision->mrope_t != nullptr && vision->mrope_h != nullptr && vision->mrope_w != nullptr;
 }
 
-bool has_mrope_arrays(const VisionPrefillInput* vision) noexcept {
-    return vision->mrope_t != nullptr && vision->mrope_h != nullptr && vision->mrope_w != nullptr;
-}
-
 }  // namespace
 
 std::uint64_t ModelRuntime::slots_state_budget(const StateOptions& state, int32_t slots) {

@@ -107,6 +107,8 @@ struct GenerationRequest {
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     SamplingParams sampling;
+    // Request field "kv_disk_cache": false keeps this request out of --kv-cache-dir.
+    bool kv_disk_cache = true;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
