@@ -43,6 +43,14 @@ enum class KvCacheStorage : std::uint8_t {
     return {};
 }
 
+// QSA indexer block keys per token per QSA layer: BF16 64 B (default), FP8 (E4M3) 32 B, FP4
+// (NVFP4: E2M1 codes + an E4M3 scale per 16 dims) 18 B.
+enum class IdxKeyStorage : std::uint8_t {
+    BF16,
+    FP8,
+    FP4,
+};
+
 enum class SpeculativeBackend : std::uint8_t {
     None,
     Mtp,
@@ -96,6 +104,7 @@ struct EngineOptions {
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;
     KvCacheStorage kv_cache            = KvCacheStorage::K8V8;
+    IdxKeyStorage idx_keys             = IdxKeyStorage::BF16;  // QSA indexer block keys (opt-in fp8 / fp4)
     SpeculativeOptions speculative;
     bool use_cuda_graph      = true;
     bool enable_vision       = true;  // load model.visual.* ViT encoder when present

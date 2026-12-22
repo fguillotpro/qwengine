@@ -37,6 +37,7 @@ struct RuntimeOptions {
     int32_t max_context              = 131072;  // 0 = auto-size from available VRAM
     int32_t prefill_chunk            = 4096;
     kernels::QsaKvFormat kv          = kernels::QsaKvFormat::K8V8;
+    kernels::IdxKeys idx_keys        = kernels::IdxKeys::BF16;  // QSA indexer block keys (opt-in fp8 / fp4)
     bool dense_bf16                  = false;
     kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
     bool mtp                         = true;

@@ -140,6 +140,18 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         }
     } else if (arg == "--kv") {
         options.kv_cache = parse_kv_storage(value("--kv"));
+    } else if (arg == "--idx-keys") {
+        const std::string_view keys = value("--idx-keys");
+        if (keys == "bf16") {
+            options.idx_keys = IdxKeyStorage::BF16;
+        } else if (keys == "fp8") {
+            options.idx_keys = IdxKeyStorage::FP8;
+        } else if (keys == "fp4") {
+            options.idx_keys = IdxKeyStorage::FP4;
+        } else {
+            throw std::invalid_argument("invalid --idx-keys (expected bf16|fp8|fp4): " +
+                                        std::string(keys));
+        }
     } else if (arg == "--dense") {
         options.dense_bf16 = parse_dense_bf16(value("--dense"));
     } else if (arg == "--no-cuda-graph") {
@@ -248,6 +260,7 @@ std::string engine_flags_usage() {
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --spec-relaxed TAU[/H]    opt-in FLy entropy-gated relaxed verify (0=lossless default; e.g. 0.5/1.2)\n"
            "  --kv k8v8|k8v4|k4v4|bf16  KV cache storage (default k8v8)\n"
+           "  --idx-keys bf16|fp8|fp4   QSA indexer block keys (64/32/18 B per token per layer; default bf16)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --no-vision               disable Qwen4-VL vision encoder (saves ~852 MiB VRAM)\n"
