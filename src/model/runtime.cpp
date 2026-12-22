@@ -48,9 +48,11 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
     const std::uint64_t draft_est =
         (has_mtp || (has_dflash && options.dflash_use_draft_head)) ? (100ull << 20) : 0;
     const std::uint64_t loop_est = has_loop ? (128ull << 20) : 0;
+    // The ViT encoder (~852 MiB BF16) loads whenever vision is enabled and the weights exist.
+    const std::uint64_t vision_est = options.enable_vision ? (900ull << 20) : 0;
     constexpr std::uint64_t kAutoHeadroom = 768ull << 20;
-    const std::uint64_t fixed_est =
-        experts_est + dense_est + dflash_est + draft_est + loop_est + kAutoHeadroom;
+    const std::uint64_t fixed_est = experts_est + dense_est + dflash_est + draft_est + loop_est +
+                                    vision_est + kAutoHeadroom;
     const std::uint64_t embed_bytes =
         std::uint64_t(dims::kVocab) * std::uint64_t(dims::kHidden) * sizeof(__nv_bfloat16);
 
@@ -68,8 +70,10 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
         wsopt.dense_bf16 = options.dense_bf16;
         wsopt.has_dflash = has_dflash;
         wsopt.has_loop   = has_loop;
+        // Every sequence slot may grow to the full context (one shared workspace).
         const std::uint64_t need =
-            fixed_est + extra_reserve + ModelState::device_bytes(sopt) +
+            fixed_est + extra_reserve +
+            ModelState::device_bytes(sopt) * std::uint64_t(std::max<int32_t>(1, options.slots)) +
             WorkspaceBuffer::device_bytes(wsopt);
         return need <= free_vram;
     };
@@ -577,7 +581,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     constexpr int32_t kSwaKeepRing = 2048;
     const int32_t swa_keep_from =
         (hooks && hooks->after_chunk)
-            ? std::min(total_end, hooks->min_snapshot_position) - kSwaKeepRing
+            ? std::min(std::max(total_end, hooks->sequence_end), hooks->min_snapshot_position) -
+                  kSwaKeepRing
             : total_end - kSwaKeepRing;
     if (!hooks) {
         CUDA_CHECK(cudaStreamSynchronize(stream_));

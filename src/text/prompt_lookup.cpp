@@ -156,6 +156,17 @@ void PromptLookup::index_until(std::span<const TokenId> context, std::size_t end
     }
 }
 
+void PromptLookup::swap_context(ContextIndex& other) noexcept {
+    std::swap(tables_, other.tables_);
+    std::swap(estimates_, other.estimates_);
+    std::swap(indexed_, other.indexed_);
+    std::swap(indexed_last_, other.indexed_last_);
+    proposal_.clear();
+    proposal_source_ = ProposalSource::None;
+    proposal_window_ = -1;
+    proposal_match_  = 0;
+}
+
 void PromptLookup::record_output(std::span<const TokenId> tokens) {
     if (!history_enabled_ || tokens.size() < 5) { return; }
     if (hist_ring_.empty()) { hist_ring_.assign(kHistoryCapacity, kHistorySentinel); }

@@ -49,6 +49,13 @@ public:
     [[nodiscard]] bool confident() const noexcept;
     static constexpr float kConfident = 0.96F;
 
+    // The in-context index of one sequence: the window tables and their estimates. An engine that
+    // interleaves several sequences keeps one per sequence and swaps it in before proposing for
+    // that sequence, so switching sequences neither resets nor re-indexes it. The cross-request
+    // history stays shared. Swapping drops the last proposal (observe() scores nothing).
+    class ContextIndex;
+    void swap_context(ContextIndex& other) noexcept;
+
     void set_history_enabled(bool enabled) noexcept { history_enabled_ = enabled; }
     [[nodiscard]] bool history_enabled() const noexcept { return history_enabled_; }
     [[nodiscard]] bool last_proposal_from_history() const noexcept {
@@ -108,6 +115,14 @@ private:
     ProposalSource proposal_source_ = ProposalSource::None;
     int proposal_window_            = -1;
     std::size_t proposal_match_     = 0; // tokens of the context suffix equal to the occurrence's
+};
+
+class PromptLookup::ContextIndex {
+    friend class PromptLookup;
+    std::array<WindowTable, kWindows.size()> tables_;
+    std::array<Estimate, kWindows.size()> estimates_{};
+    std::size_t indexed_  = 0;
+    TokenId indexed_last_ = 0;
 };
 
 } // namespace qwengine::text

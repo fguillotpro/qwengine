@@ -91,6 +91,9 @@ struct PrefillHooks {
     // Earliest position at which `after_chunk` may snapshot the state (allows skipping overwritten
     // SWA drafter KV ring writes on earlier prefill chunks). Default 0 preserves full history.
     int32_t min_snapshot_position = 0;
+    // End of the whole sequence when one prefill is split over several calls (time-sliced
+    // scheduling): the SWA skip then matches a single call up to that end. 0 = this call's end.
+    int32_t sequence_end = 0;
     // Optional early stop layer (inclusive, e.g. 11 to capture post-Prelude loop anchors without
     // running layers 12..39, logits, MTP, or DFlash2). -1 disables early stop.
     int32_t stop_after_layer = -1;

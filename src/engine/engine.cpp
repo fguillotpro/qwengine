@@ -72,6 +72,22 @@ struct PrefillCancelled {
     std::int32_t position = 0;
 };
 
+// Thrown from the prefill hook of an uncontended time-sliced prefill to hand the engine back to
+// the scheduler at a chunk boundary once another request is waiting.
+struct PrefillYield {
+    std::int32_t position = 0;
+};
+
+// Waits for the engine stream. A prefill chunk still running on the GPU reads host staging
+// buffers (PLE rows, inputs) that are shared by all slots, so a time-sliced prefill drains the
+// stream before another slot's step may rewrite them.
+void sync_stream(cudaStream_t stream) {
+    if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+        throw std::runtime_error(std::string("cudaStreamSynchronize failed: ") +
+                                 cudaGetErrorString(err));
+    }
+}
+
 engine::SpeculationMode to_mode(SpeculativeBackend backend) {
     switch (backend) {
     case SpeculativeBackend::None:
@@ -353,7 +369,15 @@ private:
     void start_runtime();
     void process(RequestState& request);
     std::unique_ptr<ActiveRequest> admit_request(std::shared_ptr<RequestState> rq);
+    std::int32_t restore_prefix(engine::SessionStore& linear, const std::vector<std::int32_t>& seq,
+                                const std::vector<engine::VisionSpan>& seq_vision,
+                                const std::vector<std::int32_t>& prompt,
+                                const std::vector<engine::VisionSpan>& prompt_vision);
     bool step_prefill(ActiveRequest& ar, bool other_active);
+    bool request_waiting() {
+        std::lock_guard lock(mu);
+        return !queue.empty();
+    }
     bool step_decode(ActiveRequest& ar);
     void finish_active(ActiveRequest& ar);
     void publish_stats();
@@ -368,7 +392,8 @@ private:
         std::vector<std::int32_t> seq;
         std::vector<engine::VisionSpan> seq_vision;
         std::unique_ptr<engine::SessionStore> linear;
-        std::unique_ptr<engine::SpeculationController> controller;
+        // This slot's in-context prompt-lookup index while another slot's is loaded in lookup_.
+        text::PromptLookup::ContextIndex lookup_index;
         std::uint64_t last_use = 0;
         bool busy              = false;
     };
@@ -378,6 +403,15 @@ private:
     std::int32_t active_engine_slot_ = 0;
     std::uint64_t slot_clock_        = 0;
     text::PromptLookup lookup_;
+    std::int32_t lookup_slot_ = 0;  // slot whose in-context index lookup_ holds
+    // Loads `slot`'s in-context lookup index into lookup_, parking the current one in its slot, so
+    // interleaved slots neither reset nor re-index it every step. The output history stays shared.
+    void bind_lookup(std::int32_t slot) {
+        if (slot == lookup_slot_ || slot_ctx_.empty()) return;
+        lookup_.swap_context(slot_ctx_[static_cast<std::size_t>(lookup_slot_)].lookup_index);
+        lookup_.swap_context(slot_ctx_[static_cast<std::size_t>(slot)].lookup_index);
+        lookup_slot_ = slot;
+    }
     std::vector<std::int32_t> seq_;
     std::vector<engine::VisionSpan> seq_vision_;
     RuntimeStats local_;
@@ -443,9 +477,12 @@ EngineOptions resolve_initial_options(EngineOptions options) {
         ro.kv                    = to_qsa_kv(options.kv_cache);
         ro.dense_bf16            = options.dense_bf16;
         ro.mtp                   = mtp;
+        ro.slots = static_cast<std::int32_t>(std::max<std::uint32_t>(1, options.sequence_slots));
+        ro.enable_vision         = options.enable_vision;
         options.max_context = static_cast<std::uint32_t>(
             model::ModelRuntime::resolve_auto_context(ro, cfg.max_positions));
-        spdlog::info("engine: --ctx auto selected {} tokens", options.max_context);
+        spdlog::info("engine: --ctx auto selected {} tokens ({} slot(s) at full context)",
+                     options.max_context, ro.slots);
     }
     if (options.max_context >
         std::uint32_t(std::numeric_limits<std::int32_t>::max() -
@@ -579,12 +616,38 @@ void Engine::Impl::start_runtime() {
             SlotContext sc;
             sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
             sc.linear->disable_branch_cache();
-            sc.controller = std::make_unique<engine::SpeculationController>(
-                to_mode(options.speculative.backend), max_mtp, max_look);
             if (integrated == 0 && i == 0) {
                 sc.linear->preallocate(rt_->snapshot_bytes());
             }
             slot_ctx_.push_back(std::move(sc));
+        }
+        // Capture every slot's decode graphs now (warmup_graphs above covered slot 0), so a slot's
+        // first request does not pay the capture (~90 ms) in its first decode steps.
+        for (std::int32_t i = 1; i < rt_->slot_count(); ++i) {
+            rt_->bind_slot(i);
+            runner_->bind_slot(i);
+            runner_->warmup_graphs();
+        }
+        rt_->bind_slot(0);
+        runner_->bind_slot(0);
+        // Each slot's KV grows on demand (VMM) up to --ctx; a request whose growth finds no VRAM
+        // fails. --ctx auto budgets every slot at full context; warn when an explicit --ctx
+        // does not.
+        if (rt_->state().is_vmm()) {
+            std::size_t free_now = 0, total_now = 0;
+            cudaMemGetInfo(&free_now, &total_now);
+            const std::size_t grow =
+                (rt_->state().bytes() - rt_->state().mapped_bytes()) *
+                static_cast<std::size_t>(rt_->slot_count());
+            if (grow > free_now) {
+                constexpr double kGiB = double(1ull << 30);
+                spdlog::warn(
+                    "{} slots at --ctx {} need up to {:.1f} GiB more state but {:.1f} GiB is "
+                    "free: concurrent long contexts can fail to grow (use --ctx auto or a smaller "
+                    "--ctx to budget every slot at full context)",
+                    rt_->slot_count(), options.max_context, double(grow) / kGiB,
+                    double(free_now) / kGiB);
+            }
         }
         active_engine_slot_ = 0;
         active_linear_      = slot_ctx_[0].linear.get();
@@ -725,6 +788,47 @@ void Engine::Impl::publish_stats() {
     }
 }
 
+// Restores into the bound slot the deepest reusable prefix of `prompt` (PR #28: vision-aware, no
+// text-only bypass): the slot's live snapshots (`linear`), a parked RAM branch or a disk entry.
+// The slot's current sequence `seq` is parked first when its state is about to be lost. A branch
+// or disk restore becomes the only snapshot of `linear`. Returns the restored position, or 0.
+std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
+                                          const std::vector<std::int32_t>& seq,
+                                          const std::vector<engine::VisionSpan>& seq_vision,
+                                          const std::vector<std::int32_t>& prompt,
+                                          const std::vector<engine::VisionSpan>& prompt_vision) {
+    const std::size_t lcp =
+        engine::common_prefix_with_vision(seq, prompt, seq_vision, prompt_vision);
+    const std::int32_t live_pos = linear.preview_live_reuse(lcp, prompt.size());
+    const auto branch_match     = sessions_->find_best_branch(prompt, prompt_vision);
+    const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
+    const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
+    const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
+    const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
+    const bool use_branch       = !use_disk && ram_pos > live_pos;
+    const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
+    // Park the current live session before rewinding/resetting it on a diverging request.
+    // With >1 VRAM-resident slots, only park when evicting a slot (not on a Tier-0 rewind).
+    const bool should_park = (slot_ctx_.size() > 1)
+                                 ? (use_disk || use_branch || live_pos == 0)
+                                 : (use_disk || use_branch || live_pos < rt_->position());
+    if (!seq.empty() && rt_->position() > 0 && should_park) {
+        sessions_->park_branch(*rt_, seq, keep_id, seq_vision, &linear);
+    }
+    std::int32_t reused = 0;
+    if (use_disk) {
+        reused = sessions_->restore_disk(*rt_, disk_match->id, nullptr, &linear);
+    }
+    if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
+        reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position, nullptr,
+                                           &linear);
+    }
+    if (reused == 0) {
+        reused = linear.restore_best(*rt_, lcp, prompt.size());
+    }
+    return reused;
+}
+
 void Engine::Impl::process(RequestState& rq) {
     struct ScopedPrewarmPause {
         io::PleStore& store;
@@ -828,6 +932,7 @@ void Engine::Impl::process(RequestState& rq) {
         active_engine_slot_ = chosen;
         rt_->bind_slot(chosen);
         runner_->bind_slot(chosen);
+        bind_lookup(chosen);
         auto& sc       = slot_ctx_[static_cast<std::size_t>(chosen)];
         sc.last_use    = ++slot_clock_;
         seq_           = std::move(sc.seq);
@@ -839,41 +944,7 @@ void Engine::Impl::process(RequestState& rq) {
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp =
-                engine::common_prefix_with_vision(seq_, prompt, seq_vision_, prompt_vision);
-            const std::int32_t live_pos = active_linear_->preview_live_reuse(lcp, prompt.size());
-            const auto branch_match     = sessions_->find_best_branch(prompt, prompt_vision);
-            const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
-            const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
-            const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
-            const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
-            const bool use_branch       = !use_disk && ram_pos > live_pos;
-            const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
-            // Park the current live session before rewinding/resetting it on a diverging request.
-            // With >1 VRAM-resident slots, only park when evicting a slot (not on a Tier-0 rewind).
-            const bool should_park = (slot_ctx_.size() > 1)
-                                         ? (use_disk || use_branch || live_pos == 0)
-                                         : (use_disk || use_branch || live_pos < rt_->position());
-            if (!seq_.empty() && rt_->position() > 0 && should_park) {
-                sessions_->park_branch(*rt_, seq_, keep_id, seq_vision_, active_linear_);
-            }
-            if (use_disk) {
-                reused = sessions_->restore_disk(*rt_, disk_match->id);
-                if (reused > 0 && active_linear_ != sessions_.get()) {
-                    active_linear_->clear();
-                    active_linear_->take(*rt_);
-                }
-            }
-            if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-                reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position);
-                if (reused > 0 && active_linear_ != sessions_.get()) {
-                    active_linear_->clear();
-                    active_linear_->take(*rt_);
-                }
-            }
-            if (reused == 0) {
-                reused = active_linear_->restore_best(*rt_, lcp, prompt.size());
-            }
+            reused = restore_prefix(*active_linear_, seq_, seq_vision_, prompt, prompt_vision);
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -1449,37 +1520,7 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
         runner_->bind_slot(chosen);
         runner_->set_sampling(sampling);
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp =
-                engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
-            const std::int32_t live_pos = sc.linear->preview_live_reuse(lcp, prompt.size());
-            const auto branch_match     = sessions_->find_best_branch(prompt, prompt_vision);
-            const auto disk_match       = sessions_->find_best_disk(prompt, prompt_vision);
-            const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
-            const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
-            const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
-            const bool use_branch       = !use_disk && ram_pos > live_pos;
-            const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
-            const bool should_park      = (use_disk || use_branch || live_pos == 0);
-            if (!sc.seq.empty() && rt_->position() > 0 && should_park) {
-                sessions_->park_branch(*rt_, sc.seq, keep_id, sc.seq_vision, sc.linear.get());
-            }
-            if (use_disk) {
-                reused = sessions_->restore_disk(*rt_, disk_match->id);
-                if (reused > 0) {
-                    sc.linear->clear();
-                    sc.linear->take(*rt_);
-                }
-            }
-            if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-                reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position);
-                if (reused > 0) {
-                    sc.linear->clear();
-                    sc.linear->take(*rt_);
-                }
-            }
-            if (reused == 0) {
-                reused = sc.linear->restore_best(*rt_, lcp, prompt.size());
-            }
+            reused = restore_prefix(*sc.linear, sc.seq, sc.seq_vision, prompt, prompt_vision);
         }
         if (reused == 0) {
             rt_->reset_sequence();
@@ -1586,51 +1627,65 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
         return true;
     }
 
+    // Without competing work the rest of the prompt runs as one pipelined prefill, exactly as in
+    // process(): no per-chunk stream sync, and the chunk hook hands the engine back to the
+    // scheduler (PrefillYield) only once a new request is waiting. While other requests are
+    // active a turn prefills at most min(chunk, 1024) tokens and drains the stream before the
+    // next slot runs.
+    const bool solo   = !other_active;
     const auto t_turn = Clock::now();
     model::PrefillHooks hooks;
     hooks.min_snapshot_position = ar.min_snap_pos;
-    hooks.after_chunk           = [&](std::int32_t position) {
+    // The drafter SWA skip follows the end of the whole prompt (n - 1 for the disk capture's
+    // first call), however many turns the prefill is split over.
+    hooks.sequence_end = ar.capture_prompt_disk ? ar.n - 1 : ar.n;
+    hooks.after_chunk  = [&](std::int32_t position) {
         if (position < ar.n && position >= ar.min_snap_pos &&
             position % engine::kSnapshotInterval == 0) {
             sc.linear->take_staged_async(*rt_);
         }
         ar.push_progress(position);
         if (rq.cancelled.load() && position < ar.n) throw PrefillCancelled{position};
+        if (solo && position < ar.n && request_waiting()) throw PrefillYield{position};
     };
 
     const model::VisionPrefillInput* vis_ptr = ar.has_vis_prefill ? &ar.vis_prefill : nullptr;
     const std::int32_t turn_budget =
-        other_active ? std::min<std::int32_t>(static_cast<std::int32_t>(options.prefill_chunk), 1024)
-                     : static_cast<std::int32_t>(options.prefill_chunk);
-    const std::int32_t next_end = std::min<std::int32_t>(ar.n, ar.prefill_pos + turn_budget);
+        std::min<std::int32_t>(static_cast<std::int32_t>(options.prefill_chunk), 1024);
+    const std::int32_t next_end =
+        solo ? ar.n : std::min<std::int32_t>(ar.n, ar.prefill_pos + turn_budget);
     const std::int32_t prev_pos = ar.prefill_pos;
+    const auto end_partial_turn = [&](std::int32_t position) {
+        // Drain the stream and any staged snapshot before another slot runs, so it cannot
+        // overwrite the shared host staging buffers or absorb this turn's GPU time.
+        sync_stream(rt_->stream());
+        sc.linear->sync_async();
+        ar.prefill_pos  = position;
+        const double dt = seconds_between(t_turn, Clock::now());
+        ar.result.timings.prefill_seconds += dt;
+        local_.prefill_seconds += dt;
+        local_.computed_prefill_tokens += std::uint64_t(position - prev_pos);
+    };
 
     try {
         if (next_end < ar.n) {
-            // Intermediate prefill chunk: synchronize stream and any staged async snapshot before
-            // yielding so another slot cannot overwrite shared ple_buf_[0] or snapshot_stage_
-            // or absorb this chunk's GPU time into its decode step timing.
             const auto span = std::span<const std::int32_t>(prompt).subspan(
                 std::size_t(ar.prefill_pos), std::size_t(next_end - ar.prefill_pos));
             rt_->prefill(span, &hooks, prompt[std::size_t(next_end)], vis_ptr);
-            if (const cudaError_t err = cudaStreamSynchronize(rt_->stream()); err != cudaSuccess) {
-                throw std::runtime_error(std::string("cudaStreamSynchronize failed: ") +
-                                         cudaGetErrorString(err));
-            }
-            sc.linear->sync_async();
-            ar.prefill_pos = next_end;
-            const double dt = seconds_between(t_turn, Clock::now());
-            ar.result.timings.prefill_seconds += dt;
-            local_.prefill_seconds += dt;
-            local_.computed_prefill_tokens += std::uint64_t(next_end - prev_pos);
+            end_partial_turn(next_end);
             return false;
         }
 
-        // Final prefill chunk + first_token() MUST run atomically (ws.X holds the last row).
-        if (ar.capture_prompt_disk && ar.prefill_pos < ar.n - 1) {
-            const auto prefix_span = std::span<const std::int32_t>(prompt).subspan(
-                std::size_t(ar.prefill_pos), std::size_t((ar.n - 1) - ar.prefill_pos));
-            rt_->prefill(prefix_span, &hooks, prompt[std::size_t(ar.n - 1)], vis_ptr);
+        // Final prefill chunk + first_token() MUST run atomically (ws.X holds the last row); the
+        // hooks never yield at the prompt end.
+        // An earlier turn may have stopped exactly at n - 1 (its last chunk already saw
+        // prompt[n - 1] as the next token), so the capture only needs the position, not a prefill.
+        if (ar.capture_prompt_disk) {
+            if (ar.prefill_pos < ar.n - 1) {
+                const auto prefix_span = std::span<const std::int32_t>(prompt).subspan(
+                    std::size_t(ar.prefill_pos), std::size_t((ar.n - 1) - ar.prefill_pos));
+                rt_->prefill(prefix_span, &hooks, prompt[std::size_t(ar.n - 1)], vis_ptr);
+            }
             const std::size_t snap_sz = rt_->full_snapshot_bytes(ar.n - 1);
             if (snap_sz > 0) {
                 ar.prompt_disk_payload.resize(snap_sz);
@@ -1645,7 +1700,12 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
                 std::size_t(ar.prefill_pos), std::size_t(ar.n - ar.prefill_pos));
             rt_->prefill(tail_span, &hooks, std::nullopt, vis_ptr);
         }
+    } catch (const PrefillYield& yielded) {
+        end_partial_turn(yielded.position);
+        return false;
     } catch (const PrefillCancelled& cancelled) {
+        // Earlier chunks of this turn may still be running: drain them before the next slot runs.
+        sync_stream(rt_->stream());
         const double dt = seconds_between(t_turn, Clock::now());
         ar.result.timings.prefill_seconds += dt;
         local_.prefill_seconds += dt;
@@ -1692,12 +1752,15 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
 
 bool Engine::Impl::step_decode(ActiveRequest& ar) {
     auto& sc           = slot_ctx_[static_cast<std::size_t>(ar.slot)];
-    auto& ctrl         = *sc.controller;
+    // One controller for every slot, as in process(): its latency model and acceptance rates
+    // carry over between requests, and a time-sliced step runs alone on the GPU.
+    auto& ctrl         = *controller_;
     RequestState& rq   = *ar.rq;
     active_engine_slot_ = ar.slot;
     active_linear_      = sc.linear.get();
     rt_->bind_slot(ar.slot);
     runner_->bind_slot(ar.slot);
+    bind_lookup(ar.slot);
 
     if (ar.decision.continuation == text::ContinuationAction::ApplyTargetControl) {
         ar.record_timed(ctrl);
@@ -1828,7 +1891,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
 void Engine::Impl::finish_active(ActiveRequest& ar) {
     auto& sc         = slot_ctx_[static_cast<std::size_t>(ar.slot)];
     RequestState& rq = *ar.rq;
-    ar.record_timed(*sc.controller);
+    ar.record_timed(*controller_);
     const auto t_end                          = Clock::now();
     ar.result.timings.decode_seconds          = seconds_between(ar.t_decode, t_end);
     ar.result.timings.generation_wall_seconds = seconds_between(ar.t_first, t_end);
@@ -1934,10 +1997,18 @@ void Engine::Impl::run_concurrent() {
                 retired = step_decode(ar);
             }
         } catch (...) {
+            // A failed turn may leave work queued on the stream (and a staged snapshot in flight)
+            // that still reads this slot's buffers: drain both before the slot is reused.
+            cudaStreamSynchronize(rt_->stream());
             auto& sc = slot_ctx_[static_cast<std::size_t>(ar.slot)];
             sc.seq.clear();
             sc.seq_vision.clear();
-            sc.linear->clear();
+            try {
+                sc.linear->clear();
+            } catch (const std::exception& error) {
+                spdlog::error("slot {}: dropping snapshots after a failed request: {}", ar.slot,
+                              error.what());
+            }
             sc.busy = false;
             ar.rq->fail(std::current_exception());
             publish_stats();
