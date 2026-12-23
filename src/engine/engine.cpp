@@ -2902,6 +2902,12 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
 }
 
 void Engine::Impl::fail_active(ActiveRequest& ar, std::exception_ptr error) {
+    // fail_active is the convergence point for concurrent-path failures: the per-step catch, the
+    // vram_gate catch, and the batched step/verify catches all route here. Drain the stale error
+    // the caller's failed operation left in the worker thread's register before this function's
+    // own CUDA work - a dirty register would abort the next bare CUDA_CHECK(cudaGetLastError())
+    // site uncatchably.
+    (void)cudaGetLastError();
     // A failed turn may leave work queued on the stream (and a staged snapshot in flight) that
     // still reads this slot's buffers: drain both before the slot is reused.
     cudaStreamSynchronize(rt_->stream());
@@ -2913,12 +2919,18 @@ void Engine::Impl::fail_active(ActiveRequest& ar, std::exception_ptr error) {
     try {
         sc.linear->clear();
     } catch (const std::exception& e) {
+        // Swallowed path: freeing pinned snapshot buffers can fail; drain the register so the
+        // stale error does not abort a later bare CUDA_CHECK site.
+        (void)cudaGetLastError();
         spdlog::error("slot {}: dropping snapshots after a failed request: {}", ar.slot, e.what());
     }
     // The slot holds no sequence now: return its grown KV for VRAM admission.
     try {
         rt_->slot_state(ar.slot).release_growth();
     } catch (const std::exception& e) {
+        // Swallowed path: releasing grown KV unmaps device memory; drain the register so the
+        // stale error does not abort a later bare CUDA_CHECK site.
+        (void)cudaGetLastError();
         spdlog::error("slot {}: releasing KV after a failed request: {}", ar.slot, e.what());
     }
     sc.busy = false;
@@ -3012,6 +3024,10 @@ void Engine::Impl::run_concurrent() {
             try {
                 fits = admission_fits(*next_rq, active_list);
             } catch (...) {
+                // v2.3 split v2.2's admission into admission_fits + admit_request; the
+                // admit_request catch drains, but this path swallows a failed device sync
+                // (releasing an idle slot's KV) and continues - drain it here too.
+                (void)cudaGetLastError();
                 {
                     std::lock_guard lock(mu);
                     if (!queue.empty() && queue.front() == next_rq) queue.pop_front();
