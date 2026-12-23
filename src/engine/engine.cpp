@@ -976,7 +976,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
             } catch (...) {
                 // A handled request failure must not leave the worker thread's CUDA error
                 // register dirty: the next request's bare CUDA_CHECK(cudaGetLastError())
-                // sites (~85 engine-wide; cuda_check aborts uncatchably) would kill the
+                // sites (engine-wide; cuda_check aborts uncatchably) would kill the
                 // engine on the stale error. Drain it here, where every request failure
                 // converges on the worker thread.
                 (void)cudaGetLastError();
@@ -2911,6 +2911,10 @@ void Engine::Impl::fail_active(ActiveRequest& ar, std::exception_ptr error) {
     // A failed turn may leave work queued on the stream (and a staged snapshot in flight) that
     // still reads this slot's buffers: drain both before the slot is reused.
     cudaStreamSynchronize(rt_->stream());
+    // The unchecked sync above can itself fail (e.g. OOM under pressure) and re-dirty the
+    // register; drain again so this function never leaves the register dirty via a
+    // catchable path.
+    (void)cudaGetLastError();
     auto& sc = slot_ctx_[static_cast<std::size_t>(ar.slot)];
     drop_spill(sc);
     ar.preempted = false;
