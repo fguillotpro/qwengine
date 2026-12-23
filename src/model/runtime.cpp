@@ -968,6 +968,10 @@ bool ModelRuntime::snapshot_to_staged_async(void* host, cudaEvent_t ready_event,
         try {
             snapshot_stage_ = DeviceBuffer(need);
         } catch (...) {
+            // The failed cudaMalloc (DeviceBuffer ctor) left the register dirty; this
+            // swallowed failure would otherwise abort the synchronous fallback's bare
+            // CUDA_CHECK sites (gdn_flush_pending) in the same call stack. Drain here.
+            (void)cudaGetLastError();
             return false;
         }
     }

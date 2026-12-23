@@ -122,6 +122,9 @@ void SessionStore::preallocate(std::size_t snapshot_bytes) {
     try {
         free_.push_back(std::make_unique<PinnedHostBuffer>(snapshot_bytes));
     } catch (const std::exception& error) {
+        // The failed cudaMallocHost left the thread's error register dirty; this path
+        // swallows the failure, so drain it here.
+        (void)cudaGetLastError();
         spdlog::warn("session snapshot preallocation failed: {}", error.what());
     }
 }
